@@ -14,40 +14,40 @@
 
 - Accept the archmage and magetypes 0.9.31 stable release.
 
-- Require archmage 0.9.31-beta.1 for SIMD dispatch; existing compression library tests and strict library lint pass (0e0268ce).
+- Require archmage 0.9.31-beta.1 for SIMD dispatch; existing compression library tests and strict library lint pass (48980e54).
 
 ## [0.4.1] - 2026-10-13
 
 ### Added
 
-- Optimized browser-target WASM execution in CI, including shared-memory SIMD, independent codec/checksum oracles and exact scalar encoded-byte parity (71ee10b).
-- Reproducible optimized WASM compiler-crash investigation for released 0.3.6, including validation of the existing SIMD module workaround (223fc30, a720edf).
-- Default-off `scan`: `deflate_scan`, `zlib_scan`, `ScanOutcome`, and `ScanError` for codec inventory; shared Huffman tables and decoder/miniz differential checks synchronize framing, and errors retain cancellation reason and progress (acc7080).
-- PNG-specific compression effort ladder via `CompressionLevel::png`, with runs-only guards and input-derived block boundaries (3f4fd61).
-- Independent PNG strip compression and streaming decoding via `png::StripCompressor` and `png::StripDecoder`, for caller-scheduled iDOT processing (e961883).
-- `StripCompressor::compress_with_history` uses up to 32 KiB of preceding input; the resulting strips require sequential decoding and are unsuitable for independent iDOT decoding. Efforts above 30 ignore history (13dc0d5).
-- `ChecksumPolicy::{Verify, Report, Ignore}` and `with_checksum` builders; existing `with_skip_checksum` behavior remains available (bb8e411).
+- Optimized browser-target WASM execution in CI, including shared-memory SIMD, independent codec/checksum oracles and exact scalar encoded-byte parity (869620d).
+- Reproducible optimized WASM compiler-crash investigation for released 0.3.6, including validation of the existing SIMD module workaround (2e5e0f7, b5f9125).
+- Default-off `scan`: `deflate_scan`, `zlib_scan`, `ScanOutcome`, and `ScanError` for codec inventory; shared Huffman tables and decoder/miniz differential checks synchronize framing, and errors retain cancellation reason and progress (6da03be).
+- PNG-specific compression effort ladder via `CompressionLevel::png`, with runs-only guards and input-derived block boundaries (d2a5963).
+- Independent PNG strip compression and streaming decoding via `png::StripCompressor` and `png::StripDecoder`, for caller-scheduled iDOT processing (1fa63f7).
+- `StripCompressor::compress_with_history` uses up to 32 KiB of preceding input; the resulting strips require sequential decoding and are unsuitable for independent iDOT decoding. Efforts above 30 ignore history (766a3b9).
+- `ChecksumPolicy::{Verify, Report, Ignore}` and `with_checksum` builders; existing `with_skip_checksum` behavior remains available (abe4371).
 
 ### Changed
 
-- Inflate uses double-literal tables, chunked match copies and runtime-dispatched x86 loops. One-shot decoding may overwrite bytes beyond `output_written` within the supplied output slice; callers needing to preserve a tail must exclude it from that slice (85241b5, 3945e3e, 55f8045, 66ead6f).
-- Streaming decode reuses tables on reset and grows input staging as needed; std builds cache fixed-Huffman tables (bb058c6, 0c9c89c).
-- Dependency floors updated to `archmage` 0.9.30 and `enough` 0.4.4; archmage 0.9.30 fixes a dispatch-disable race relevant to tier tests (c02c2f4, 8cdc1a21).
+- Inflate uses double-literal tables, chunked match copies and runtime-dispatched x86 loops. One-shot decoding may overwrite bytes beyond `output_written` within the supplied output slice; callers needing to preserve a tail must exclude it from that slice (f919db3, 3945e3e, 55f8045, b2b4f1e).
+- Streaming decode reuses tables on reset and grows input staging as needed; std builds cache fixed-Huffman tables (e12cd06, db75796).
+- Dependency floors updated to `archmage` 0.9.30 and `enough` 0.4.4; archmage 0.9.30 fixes a dispatch-disable race relevant to tier tests (35c2ccd, 3fe99b2f).
 
 ### Fixed
 
-- Seed WASM Adler-32 SIMD sums from the first input pair to avoid the current-nightly LLVM InstCombine crash while retaining optimized shared-memory SIMD and exact output (ba436c7).
-- Scanner corpus tests accept a caller-provided directory without initializing the optional download cache, retaining cross-container coverage when home is not writable (acc7080).
-- Focus Miri on bounded unchecked-memory and caller tests so the soundness gate completes; broad native coverage remains unchanged (65534189).
-- Primed-strip and parallel-gzip near-optimal output no longer depends on compressor reuse (13dc0d5).
-- Reused decoders clear stale `checksum_matched()` results before raw decode and early wrapper errors (66e37b11).
-- Incremental compression emits all input, carries partial bytes across calls, and terminates empty final calls correctly (78fabb5).
-- Compressors remain reusable after cooperative cancellation (1383ac5).
-- Parallel gzip supports full-optimal efforts through a serial fallback, and near-optimal chunk dictionaries survive window slides (dd28ead, 14017cc).
-- Full-optimal compression splits oversized literal stores before packed sequence counts overflow (486e04c).
-- Full-optimal parsing polls cancellation inside greedy parsing, dynamic programming and block splitting; timeouts retain the best parse found (46966b4, 1d62cb7, fb272d5).
-- Restore no_std+compress+unchecked builds and wasm32 simd128 builds without the simd feature (eb17f1de, af79e9d).
-- Preserve native C-oracle checks while keeping Rust assertions under Miri, and expand cross-API PNG conformance through effort 31 (9e5da1da, c82d7631).
+- Seed WASM Adler-32 SIMD sums from the first input pair to avoid the current-nightly LLVM InstCombine crash while retaining optimized shared-memory SIMD and exact output (963ae1e).
+- Scanner corpus tests accept a caller-provided directory without initializing the optional download cache, retaining cross-container coverage when home is not writable (6da03be).
+- Focus Miri on bounded unchecked-memory and caller tests so the soundness gate completes; broad native coverage remains unchanged (060b7f2f).
+- Primed-strip and parallel-gzip near-optimal output no longer depends on compressor reuse (766a3b9).
+- Reused decoders clear stale `checksum_matched()` results before raw decode and early wrapper errors (d837ae11).
+- Incremental compression emits all input, carries partial bytes across calls, and terminates empty final calls correctly (74f2884).
+- Compressors remain reusable after cooperative cancellation (7e6e6e3).
+- Parallel gzip supports full-optimal efforts through a serial fallback, and near-optimal chunk dictionaries survive window slides (19e4a38, 5b8b04f).
+- Full-optimal compression splits oversized literal stores before packed sequence counts overflow (505445f).
+- Full-optimal parsing polls cancellation inside greedy parsing, dynamic programming and block splitting; timeouts retain the best parse found (2551b6b, 1d62cb7, 07036d6).
+- Restore no_std+compress+unchecked builds and wasm32 simd128 builds without the simd feature (0ec14f8e, 874088c).
+- Preserve native C-oracle checks while keeping Rust assertions under Miri, and expand cross-API PNG conformance through effort 31 (e830112d, 08525433).
 
 ## [0.4.0] - 2026-07-14
 
@@ -56,18 +56,18 @@
 - **BREAKING (0.4.0):** compression is now behind the `compress` feature
   (on by default, implies `alloc`). `default-features = false` consumers that
   used `Compressor`/`CompressionLevel` via `alloc`/`std` must add `compress`;
-  benches and examples declare `required-features = ["compress"]` (ba343a6).
+  benches and examples declare `required-features = ["compress"]` (2e68e1f).
 - **BREAKING (0.4.0):** SIMD is now behind the `simd` feature (on by default);
   archmage is an optional dependency. Without `simd`, Adler-32/CRC-32 use the
   scalar paths (identical output, verified by the C parity suite) and the
   matchfinder init/rebase helpers drop `#[autoversion]` multiversioning.
-  `avx512` now implies `simd`; `threads` now implies `compress` (a720edf).
+  `avx512` now implies `simd`; `threads` now implies `compress` (b5f9125).
 - Compress-only code is module-gated rather than attr-gated: checksum SIMD
   tiers live in `mod simd`, compress-only byte helpers in
   `fast_bytes::compress_only`, and Compressor-dependent decompression tests in
   gated sibling test modules. Decompression tests that compress via libdeflater
   (C) now run in decode-only builds — 105 decode-only lib tests, up from a
-  would-have-been 72 (645fdaf).
+  would-have-been 72 (86db58d).
 - Docs: effort range corrected to 0-200 everywhere (31-200 = Zopfli-style
   FullOptimal, `iterations = effort − 16`); README/lib.rs gained a feature
   table, decode-only build guide, and 0.3→0.4 migration note.
@@ -77,7 +77,7 @@
   **unconditionally** — available in `no_std` builds, not just under `std`;
   `StreamError`'s impl tracks its own `alloc` gate. The `std` feature now
   gates only the `std::io::{Read, BufRead}` integration (`BufReadSource`).
-  Additive — `cargo semver-checks` reports no new break (220eb99).
+  Additive — `cargo semver-checks` reports no new break (787f05a).
 
 ### Removed
 
@@ -85,7 +85,7 @@
   `no_std` builds use a local deterministic `log2_series` (exact exponent +
   atanh-series mantissa, ~1e-8 bits absolute error, accuracy-tested against
   `f64::log2`). Only call sites were the Zopfli entropy estimate's two log2
-  calls — cost-model setup, not a hot loop (9f22a14).
+  calls — cost-model setup, not a hot loop (a4e9a97).
 
 ### Fixed
 
@@ -97,7 +97,7 @@
 - Two `DecompressionError::OutputLimitExceeded` intra-doc links
   (`Decompressor`/`StreamDecompressor::with_max_output_size`) were bare and
   unresolvable from `error.rs`'s scope; now fully-qualified `crate::` targets so
-  docs.rs renders them. `cargo doc` is clean under `-D warnings` (220eb99).
+  docs.rs renders them. `cargo doc` is clean under `-D warnings` (787f05a).
 
 ### Changed (earlier, docs/infra)
 
