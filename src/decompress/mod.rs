@@ -859,6 +859,49 @@ mod match_copy_tests;
 // build_decode_table
 // ---------------------------------------------------------------------------
 
+/// Fill double-literal entries for all literal codeword pairs whose combined
+/// length equals `len` (`len1 + len2 == len`), directly into `decode_table`.
+///
+/// Called incrementally during `build_decode_table_inner::<true>` right before
+/// `decode_table[0..1<<len]` is doubled to `1<<(len+1)`, so each pair is
+/// written once and replicated by `copy_within`, avoiding a full `1 << table_bits`
+/// post-pass when no short literals exist (e.g., high-entropy blocks with
+/// `min_lit_len >= 6` perform zero extra work).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn fill_double_pairs_at_len(
+    decode_table: &mut [u32],
+    short_lits: &[(u16, u8); 256],
+    lit_start: &[u16; DEFLATE_MAX_CODEWORD_LEN + 1],
+    lit_end: &[u16; DEFLATE_MAX_CODEWORD_LEN + 1],
+    min_lit_len: u32,
+    len: u32,
+    any_doubles: &mut bool,
+) {
+    if min_lit_len > len / 2 {
+        return;
+    }
+    let min_l1 = min_lit_len as usize;
+    let max_l1 = (len - min_lit_len) as usize;
+    let len_u = len as usize;
+    for l1 in min_l1..=max_l1 {
+        let l2 = len_u - l1;
+        let s1 = &short_lits[lit_start[l1] as usize..lit_end[l1] as usize];
+        let s2 = &short_lits[lit_start[l2] as usize..lit_end[l2] as usize];
+        if s1.is_empty() || s2.is_empty() {
+            continue;
+        }
+        *any_doubles = true;
+        for &(cw1, sym1) in s1 {
+            let base = HUFFDEC_LITERAL | HUFFDEC_DOUBLE_LITERAL | ((sym1 as u32) << 16) | len;
+            let cw1_u = cw1 as usize;
+            for &(cw2, sym2) in s2 {
+                decode_table[cw1_u | ((cw2 as usize) << l1)] = base | ((sym2 as u32) << 8);
+            }
+        }
+    }
+}
+
 /// Build a Huffman decode table from codeword lengths.
 ///
 /// Returns true on success, false if the lengths don't form a valid code.
@@ -869,11 +912,72 @@ pub(crate) fn build_decode_table(
     lens: &[u8],
     num_syms: usize,
     decode_results: &[u32],
+    table_bits: u32,
+    max_codeword_len: u32,
+    sorted_syms: &mut [u16],
+    table_bits_ret: Option<&mut u32>,
+) -> bool {
+    build_decode_table_inner::<false>(
+        decode_table,
+        lens,
+        num_syms,
+        decode_results,
+        table_bits,
+        max_codeword_len,
+        sorted_syms,
+        table_bits_ret,
+        None,
+    )
+}
+
+/// Build a litlen Huffman decode table and populate double-literal entries
+/// incrementally during the doubling pass.
+///
+/// Sets `*any_doubles_ret` to `true` iff at least one double-literal entry was
+/// written (so callers can keep `litlen_doubles = false` on high-entropy blocks
+/// with no short literal pairs). Produces a table bit-for-bit identical to
+/// `build_decode_table` followed by `add_double_literals`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_litlen_decode_table_with_doubles(
+    decode_table: &mut [u32],
+    lens: &[u8],
+    num_syms: usize,
+    decode_results: &[u32],
+    table_bits: u32,
+    max_codeword_len: u32,
+    sorted_syms: &mut [u16],
+    table_bits_ret: &mut u32,
+    any_doubles_ret: &mut bool,
+) -> bool {
+    build_decode_table_inner::<true>(
+        decode_table,
+        lens,
+        num_syms,
+        decode_results,
+        table_bits,
+        max_codeword_len,
+        sorted_syms,
+        Some(table_bits_ret),
+        Some(any_doubles_ret),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_decode_table_inner<const ADD_DOUBLES: bool>(
+    decode_table: &mut [u32],
+    lens: &[u8],
+    num_syms: usize,
+    decode_results: &[u32],
     mut table_bits: u32,
     mut max_codeword_len: u32,
     sorted_syms: &mut [u16],
     table_bits_ret: Option<&mut u32>,
+    mut any_doubles_ret: Option<&mut bool>,
 ) -> bool {
+    if let Some(d) = any_doubles_ret.as_deref_mut() {
+        *d = false;
+    }
+
     let mut len_counts = [0u32; DEFLATE_MAX_CODEWORD_LEN + 1];
     let mut offsets = [0u32; DEFLATE_MAX_CODEWORD_LEN + 1];
 
@@ -932,6 +1036,14 @@ pub(crate) fn build_decode_table(
         return true;
     }
 
+    // Short literal tracking for incremental double-literal construction.
+    let mut short_lits = [(0u16, 0u8); 256];
+    let mut short_lit_len = 0usize;
+    let mut lit_start = [0u16; DEFLATE_MAX_CODEWORD_LEN + 1];
+    let mut lit_end = [0u16; DEFLATE_MAX_CODEWORD_LEN + 1];
+    let mut min_lit_len = u32::MAX;
+    let mut any_doubles = false;
+
     // Complete code. Fill main table entries with incremental doubling.
     let mut codeword: u32 = 0;
     let mut len: u32 = 1;
@@ -942,17 +1054,54 @@ pub(crate) fn build_decode_table(
     let mut cur_table_end: u32 = 1u32 << len;
 
     while len <= table_bits {
+        if ADD_DOUBLES {
+            lit_start[len as usize] = short_lit_len as u16;
+        }
         loop {
-            decode_table[codeword as usize] =
-                make_decode_table_entry(decode_results, sorted_syms[sorted_pos] as u32, len);
+            let sym = sorted_syms[sorted_pos] as u32;
+            decode_table[codeword as usize] = make_decode_table_entry(decode_results, sym, len);
             sorted_pos += 1;
 
+            if ADD_DOUBLES && sym < 256 && len < table_bits {
+                short_lits[short_lit_len] = (codeword as u16, sym as u8);
+                short_lit_len += 1;
+                if len < min_lit_len {
+                    min_lit_len = len;
+                }
+            }
+
             if codeword == cur_table_end - 1 {
+                if ADD_DOUBLES {
+                    lit_end[len as usize] = short_lit_len as u16;
+                    fill_double_pairs_at_len(
+                        decode_table,
+                        &short_lits,
+                        &lit_start,
+                        &lit_end,
+                        min_lit_len,
+                        len,
+                        &mut any_doubles,
+                    );
+                }
                 // Last codeword (all 1's) — double table to fill remaining
                 while len < table_bits {
                     decode_table.copy_within(0..cur_table_end as usize, cur_table_end as usize);
                     cur_table_end <<= 1;
                     len += 1;
+                    if ADD_DOUBLES {
+                        fill_double_pairs_at_len(
+                            decode_table,
+                            &short_lits,
+                            &lit_start,
+                            &lit_end,
+                            min_lit_len,
+                            len,
+                            &mut any_doubles,
+                        );
+                    }
+                }
+                if let Some(d) = any_doubles_ret {
+                    *d = any_doubles;
                 }
                 return true;
             }
@@ -968,6 +1117,19 @@ pub(crate) fn build_decode_table(
             }
         }
 
+        if ADD_DOUBLES {
+            lit_end[len as usize] = short_lit_len as u16;
+            fill_double_pairs_at_len(
+                decode_table,
+                &short_lits,
+                &lit_start,
+                &lit_end,
+                min_lit_len,
+                len,
+                &mut any_doubles,
+            );
+        }
+
         // Advance to next codeword length
         loop {
             len += 1;
@@ -978,6 +1140,17 @@ pub(crate) fn build_decode_table(
             count = len_counts[len as usize];
             if count != 0 {
                 break;
+            }
+            if ADD_DOUBLES && len <= table_bits {
+                fill_double_pairs_at_len(
+                    decode_table,
+                    &short_lits,
+                    &lit_start,
+                    &lit_end,
+                    min_lit_len,
+                    len,
+                    &mut any_doubles,
+                );
             }
         }
     }
@@ -1024,6 +1197,9 @@ pub(crate) fn build_decode_table(
 
         // Advance to next codeword
         if codeword == (1u32 << len) - 1 {
+            if let Some(d) = any_doubles_ret {
+                *d = any_doubles;
+            }
             return true; // last codeword
         }
         let bit = 1u32 << bsr32(codeword ^ ((1u32 << len) - 1));
@@ -1236,21 +1412,33 @@ impl Decompressor {
                 }
                 // Build litlen table (may overwrite lens via aliasing in C,
                 // but in Rust they're separate arrays so no issue)
-                if !build_decode_table(
-                    &mut self.litlen_decode_table,
-                    &self.lens,
-                    num_litlen_syms,
-                    &LITLEN_DECODE_RESULTS,
-                    LITLEN_TABLEBITS,
-                    15,
-                    &mut self.sorted_syms,
-                    Some(&mut self.litlen_tablebits),
-                ) {
+                self.litlen_doubles = false;
+                let ok = if wants_double_literals(input.len() - in_pos) {
+                    build_litlen_decode_table_with_doubles(
+                        &mut self.litlen_decode_table,
+                        &self.lens,
+                        num_litlen_syms,
+                        &LITLEN_DECODE_RESULTS,
+                        LITLEN_TABLEBITS,
+                        15,
+                        &mut self.sorted_syms,
+                        &mut self.litlen_tablebits,
+                        &mut self.litlen_doubles,
+                    )
+                } else {
+                    build_decode_table(
+                        &mut self.litlen_decode_table,
+                        &self.lens,
+                        num_litlen_syms,
+                        &LITLEN_DECODE_RESULTS,
+                        LITLEN_TABLEBITS,
+                        15,
+                        &mut self.sorted_syms,
+                        Some(&mut self.litlen_tablebits),
+                    )
+                };
+                if !ok {
                     return Err(bad);
-                }
-                self.litlen_doubles = wants_double_literals(input.len() - in_pos);
-                if self.litlen_doubles {
-                    add_double_literals(&mut self.litlen_decode_table, self.litlen_tablebits);
                 }
             } else if block_type == DEFLATE_BLOCKTYPE_UNCOMPRESSED {
                 // --- Uncompressed block ---
@@ -3089,6 +3277,118 @@ mod compress_roundtrip_tests {
             .deflate_decompress(&compressed[..csize], &mut output, enough::Unstoppable)
             .unwrap();
         assert_eq!(result.output_written, 100);
+    }
+
+    #[test]
+    fn incremental_double_literals_match_postpass() {
+        // Test across diverse valid Huffman length distributions:
+        // 1. Static DEFLATE litlen lengths (7/8/9 bits)
+        // 2. Single-symbol incomplete tree (1 bit)
+        // 3. Skewed short-literal tree with gaps in lengths (1, 3, 5, 9, 12)
+        // 4. High-entropy photo-like tree (all lengths >= 6, min 6 -> zero doubles on 11-bit)
+        // 5. Dense 5/6/7/8/9/10/11/13 tree with subtables and gap at len 11
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+
+        // Case 1: Fixed DEFLATE
+        let mut fixed = vec![0u8; 288];
+        fixed[..144].fill(8);
+        fixed[144..256].fill(9);
+        fixed[256..280].fill(7);
+        fixed[280..288].fill(8);
+        cases.push(fixed);
+
+        // Case 2: Incomplete single symbol
+        let mut single = vec![0u8; 257];
+        single[65] = 1;
+        cases.push(single);
+
+        // Case 3: Short literals with length gaps (len 1, 3, 4, 8)
+        // Kraft sum: 1*2^-1 + 2*2^-3 + 2*2^-4 + 32*2^-8 = 1/2 + 1/4 + 1/8 + 1/8 = 1
+        let mut gapped = vec![0u8; 286];
+        gapped[0] = 1;
+        gapped[1] = 3;
+        gapped[2] = 3;
+        gapped[3] = 4;
+        gapped[256] = 4; // EOB at len 4 (non-literal)
+        gapped[10..42].fill(8);
+        cases.push(gapped);
+
+        // Case 4: High-entropy all >= 6 bits (16*2^-6 + 32*2^-7 + 128*2^-8 = 1/4 + 1/4 + 1/2 = 1)
+        let mut high_ent = vec![0u8; 286];
+        high_ent[0..16].fill(6);
+        high_ent[16..48].fill(7);
+        high_ent[48..175].fill(8);
+        high_ent[256] = 8;
+        cases.push(high_ent);
+
+        // Case 5: Mixed lengths with subtables (len 3, 5, 10, 12; gap at len 11!)
+        // 4*2^-3 (1/2) + 14*2^-5 (7/16) + 32*2^-10 (1/32) + 128*2^-12 (1/32) = 1
+        let mut sub_gap = vec![0u8; 286];
+        sub_gap[0..4].fill(3);
+        sub_gap[4..18].fill(5);
+        sub_gap[18..50].fill(10);
+        sub_gap[50..177].fill(12);
+        sub_gap[256] = 12;
+        cases.push(sub_gap);
+
+        // Case 6: Gap at len 6 where 3+3=6 produces doubles
+        // 4*2^-3 (1/2) + 64*2^-8 (1/4) + 128*2^-9 (1/4) = 1 (gap at 4,5,6,7!)
+        let mut gap6 = vec![0u8; 286];
+        gap6[0..4].fill(3);
+        gap6[4..68].fill(8);
+        gap6[68..195].fill(9);
+        gap6[256] = 9;
+        cases.push(gap6);
+
+        for (idx, lens) in cases.iter().enumerate() {
+            let mut ref_table = [0u32; LITLEN_ENOUGH];
+            let mut new_table = [0u32; LITLEN_ENOUGH];
+            let mut sorted = [0u16; DEFLATE_MAX_NUM_SYMS];
+            let mut ref_bits = 0u32;
+            let mut new_bits = 0u32;
+            let mut any_doubles = false;
+
+            assert!(
+                build_decode_table(
+                    &mut ref_table,
+                    lens,
+                    lens.len(),
+                    &LITLEN_DECODE_RESULTS,
+                    LITLEN_TABLEBITS,
+                    15,
+                    &mut sorted,
+                    Some(&mut ref_bits),
+                ),
+                "case {idx} ref build failed"
+            );
+            add_double_literals(&mut ref_table, ref_bits);
+            let ref_has_doubles = ref_table[..1usize << ref_bits].iter().any(|&e| {
+                e & (HUFFDEC_LITERAL | HUFFDEC_DOUBLE_LITERAL)
+                    == (HUFFDEC_LITERAL | HUFFDEC_DOUBLE_LITERAL)
+            });
+
+            assert!(
+                build_litlen_decode_table_with_doubles(
+                    &mut new_table,
+                    lens,
+                    lens.len(),
+                    &LITLEN_DECODE_RESULTS,
+                    LITLEN_TABLEBITS,
+                    15,
+                    &mut sorted,
+                    &mut new_bits,
+                    &mut any_doubles,
+                ),
+                "case {idx} new build failed"
+            );
+
+            assert_eq!(new_bits, ref_bits, "case {idx} tablebits mismatch");
+            assert_eq!(
+                any_doubles, ref_has_doubles,
+                "case {idx} any_doubles mismatch"
+            );
+            assert_eq!(new_table, ref_table, "case {idx} decode table mismatch");
+        }
     }
 }
 

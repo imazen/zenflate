@@ -8,34 +8,22 @@ Pure Rust DEFLATE / zlib / gzip. Compression spans effort levels 0–200 (with a
 
 ```toml
 [dependencies]
-zenflate = "0.4.1"
+zenflate = "0.5.0"
 ```
 
 ```rust
-use zenflate::{Compressor, Decompressor, CompressionLevel, Unstoppable};
+use zenflate::{CompressionLevel, gzip_compress, gzip_decompress};
 
 let data = b"the quick brown fox jumps over the lazy dog, again and again";
 
-// Compress with the balanced preset (raw DEFLATE; zlib_/gzip_ variants share this shape).
-let mut compressor = Compressor::new(CompressionLevel::balanced());
-let mut packed = vec![0u8; Compressor::deflate_compress_bound(data.len())];
-let n = compressor.deflate_compress(data, &mut packed, Unstoppable).unwrap();
-
-// Decompress into a caller-sized buffer — its length is your hard size cap.
-let mut out = vec![0u8; data.len()];
-let r = Decompressor::new()
-    .deflate_decompress(&packed[..n], &mut out, Unstoppable)
-    .unwrap();
-assert_eq!(&out[..r.output_written], data);
+let packed = gzip_compress(data, CompressionLevel::balanced()).unwrap();
+let restored = gzip_decompress(&packed, 1024 * 1024).unwrap();
+assert_eq!(restored, data);
 ```
 
-Need gzip/zlib framing, streaming, parallel gzip, cancellation, or fine-grained
-effort control? Those are covered below.
-
-The development branch also provides `gzip_compress` and `zlib_compress`
-with `compress` enabled, and `gzip_decompress` and `zlib_decompress` with
-`alloc` enabled. These helpers return an owned buffer. The decompression
-helpers take a maximum output size in bytes.
+The second argument to `gzip_decompress` caps the decoded length in bytes.
+`zlib_compress` and `zlib_decompress` have the same shape. The APIs below
+cover caller-owned buffers, raw DEFLATE, streaming, and cancellation.
 
 ## Usage
 
@@ -162,178 +150,11 @@ compressor.gzip_compress(data, &mut out, Unstoppable)?;
 decompressor.gzip_decompress(compressed, &mut out, Unstoppable)?;
 ```
 
-### Compression levels
+### Advanced usage
 
-Pick a preset or dial in a specific effort from 0 to 200:
-
-```rust
-use zenflate::CompressionLevel;
-
-// Named presets
-CompressionLevel::none()      // effort 0  — store (no compression)
-CompressionLevel::fastest()   // effort 1  — turbo hash table
-CompressionLevel::fast()      // effort 10 — greedy hash chains
-CompressionLevel::balanced()  // effort 15 — lazy matching (default)
-CompressionLevel::high()      // effort 22 — double-lazy matching
-CompressionLevel::best()      // effort 30 — near-optimal parsing
-
-// Fine-grained control (0-200, clamped)
-CompressionLevel::new(12)     // lazy matching, mid-range
-CompressionLevel::new(25)     // near-optimal, fast end
-CompressionLevel::new(46)     // Zopfli-style full-optimal, 30 iterations
-
-// Byte-identical C libdeflate compatibility (0-12)
-CompressionLevel::libdeflate(6)
-```
-
-| Preset | Effort | Strategy | Description |
-|--------|--------|----------|-------------|
-| `none()` | 0 | Store | Framing only, no compression |
-| `fastest()` | 1 | Turbo | Low-effort preset |
-| `fast()` | 10 | Greedy | Hash chains |
-| `balanced()` | 15 | Lazy | Lazy matching — good default |
-| `high()` | 22 | Lazy2 | Double-lazy matching |
-| `best()` | 30 | Near-optimal | Near-optimal preset |
-
-Effort levels map to seven strategies:
-
-| Effort | Strategy | Notes |
-|--------|----------|-------|
-| 0 | Store | No compression |
-| 1-4 | Turbo | Single-entry hash table, fastest |
-| 5-9 | FastHt | 2-entry hash table, increasing match length |
-| 10 | Greedy | Hash chains with greedy matching |
-| 11-17 | Lazy | Hash chains with lazy matching |
-| 18-22 | Lazy2 | Double-lazy matching |
-| 23-30 | Near-optimal | Near-optimal parsing via binary trees |
-| 31-200 | FullOptimal | Zopfli-style iterative optimal parsing (`iterations = effort − 16`); very slow, maximum density |
-
-Higher effort within a strategy increases search depth and match quality.
-Strategy transitions (e.g. e9→e10, e10→e11) can occasionally produce
-slightly larger output on specific inputs due to algorithmic differences.
-Use `CompressionLevel::monotonicity_fallback()` to detect and handle these
-transitions — it returns the previous strategy's max effort so you can
-compare both and pick the smaller result.
-
-Reuse `Compressor` and `Decompressor` across calls to avoid re-initialization.
-
-#### Recommended effort levels
-
-For most uses, `balanced()` (effort 15) is a good default. Use `fast()` (effort 10)
-to spend less time searching for matches.
-
-### PNG image data
-
-`CompressionLevel::png(effort)` is tuned for PNG IDAT streams: filtered
-scanlines with long byte runs and literal-heavy residuals.
-
-| Effort | Encoder |
-|--------|---------|
-| `png(1)` | Ultra-fast: literals and zero runs, one Huffman table per stream |
-| `png(2)` | Runs only, exact Huffman tables per block |
-| `png(3)` | Runs + hashed repeats of 8+ bytes |
-| `png(4..=9)` | Runs + hashed repeats of 5+ bytes, hash chains of growing depth |
-| `png(10..=18)` | Lazy matching, search depth 16 → 800 |
-| `png(19..=22)` | Near-optimal parsing, search depth 16 → 35 |
-| `png(23..=30)` | `new(23..=30)`'s near-optimal settings |
-| `png(31..)` | Same as `new(31..)` (full optimal parsing) |
-
-From `png(3)` through `png(30)` a runs-only guard compares the selected blocks
-against a runs-only parse and writes the cheaper Huffman encoding. After a
-clear loss, the guard skips the next three blocks. This improves flat-colour
-art but does not guarantee output no larger than `png(2)`.
-From `png(10)` through `png(26)` target block boundaries come from the input
-alone; near-optimal parsing can still end a block early if its match cache
-fills. `png(27..=30)` can also split inside those input-derived segments;
-higher effort does not guarantee smaller output. `monotonicity_fallback()` names the lower level
-to compare against at each change of algorithm.
-
-```rust
-use zenflate::{Compressor, CompressionLevel, Unstoppable};
-
-let mut compressor = Compressor::new(CompressionLevel::png(6));
-let mut idat = vec![0u8; Compressor::zlib_compress_bound(filtered_rows.len())];
-let size = compressor.zlib_compress(&filtered_rows, &mut idat, Unstoppable)?;
-```
-
-### PNG strips for parallel encode and decode
-
-`zenflate::png::{StripCompressor, StripDecoder}` split one PNG zlib stream into
-independent strips of whole rows (PNG's `iDOT` layout). Each strip is
-compressed without history from earlier strips, so strips can be compressed
-on separate threads, and the concatenation is still one valid zlib stream that
-any decoder reads. `StripDecoder` inflates one strip on its own (streaming,
-`fill`/`peek`/`advance`) and reports whether it ended where the next strip
-begins, so an `iDOT`-aware decoder can inflate strips in parallel and verify
-the result against the stream's Adler-32.
-
-```rust
-use zenflate::png::StripCompressor;
-use zenflate::{CompressionLevel, Unstoppable, adler32, adler32_combine};
-
-let mut c = StripCompressor::new(CompressionLevel::png(4));
-let mut z = c.zlib_header().to_vec();
-let mut adler = 1;
-for (k, strip) in strips.iter().enumerate() {
-    let mut out = vec![0u8; StripCompressor::bound(strip.len())];
-    let n = c.compress(strip, k + 1 == strips.len(), &mut out, Unstoppable)?;
-    z.extend_from_slice(&out[..n]);
-    adler = adler32_combine(adler, adler32(1, strip), strip.len());
-}
-z.extend_from_slice(&adler.to_be_bytes());
-```
-
-For ordinary sequential decoding, `compress_with_history(input, strip_start,
-is_last, output, stop)` lets a strip reference the preceding 32 KiB. Supply the
-history and strip in one slice; only `input[strip_start..]` is emitted. Those
-strips can be compressed independently but must be decoded in order with the
-preceding output available. Do not use them for independent iDOT decoding.
-Efforts above 30 currently ignore history and compress the strip alone.
-
-### Parallel gzip compression
-
-```rust
-use zenflate::{Compressor, CompressionLevel, Unstoppable};
-
-let mut compressor = Compressor::new(CompressionLevel::balanced());
-let num_threads = 4;
-let bound = Compressor::gzip_compress_bound(data.len()) + num_threads * 5;
-let mut compressed = vec![0u8; bound];
-let size = compressor
-    .gzip_compress_parallel(data, &mut compressed, num_threads, Unstoppable)
-    .unwrap();
-```
-
-Splits input into chunks with 32KB dictionary overlap, compresses in parallel,
-concatenates into a valid gzip stream. Scaling depends on input size and content.
-
-### Cancellation
-
-All compression and whole-buffer decompression methods accept a `stop` parameter
-implementing the `Stop` trait. Pass `Unstoppable` to disable cancellation, or
-implement `Stop` to check a flag periodically:
-
-```rust
-use zenflate::{Stop, StopReason, Unstoppable};
-
-// Unstoppable — never cancels
-compressor.deflate_compress(data, &mut out, Unstoppable)?;
-
-// Custom cancellation
-struct MyStop { cancelled: std::sync::Arc<std::sync::atomic::AtomicBool> }
-impl Stop for MyStop {
-    fn check(&self) -> Result<(), StopReason> {
-        if self.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-            Err(StopReason::Cancelled)
-        } else {
-            Ok(())
-        }
-    }
-}
-```
-
-Streaming decompression doesn't take a `Stop` parameter — the caller controls
-the loop and can stop between `fill()` calls.
+- [Compression levels](https://github.com/imazen/zenflate/blob/main/docs/usage.md#compression-levels) covers presets, effort 0–200 and libdeflate compatibility.
+- [PNG image data](https://github.com/imazen/zenflate/blob/main/docs/usage.md#png-image-data) and [PNG strips](https://github.com/imazen/zenflate/blob/main/docs/usage.md#png-strips-for-parallel-encode-and-decode) cover filtered rows, parallel strips and history.
+- [Parallel gzip](https://github.com/imazen/zenflate/blob/main/docs/usage.md#parallel-gzip-compression) and [cooperative cancellation](https://github.com/imazen/zenflate/blob/main/docs/usage.md#cancellation) cover long-running operations.
 
 ## Features
 
@@ -345,6 +166,7 @@ the loop and can stop between `fill()` calls.
 | `simd` | yes | Runtime-dispatched SIMD checksums and matchfinder multiversioning (via archmage); without it, scalar paths |
 | `avx512` | yes | AVX-512 SIMD tiers (implies `simd`) |
 | `threads` | yes | Parallel gzip (`gzip_compress_parallel`, implies `compress`); disable for thread-less `wasm32` |
+| `scan` | no | Count-only DEFLATE and zlib stream inspection without materializing decoded bytes |
 | `unchecked` | no | Elide bounds checks in compression hot paths |
 
 Decompression works in `no_std` without `alloc`; all state is stack-allocated.
@@ -352,7 +174,7 @@ Decompression works in `no_std` without `alloc`; all state is stack-allocated.
 For a minimal, fast-to-compile decoder, disable default features:
 
 ```toml
-zenflate = { version = "0.4.1", default-features = false, features = ["std"] }
+zenflate = { version = "0.5.0", default-features = false, features = ["std"] }
 ```
 
 That decode-only configuration has a single direct
@@ -365,11 +187,9 @@ by `alloc` / always-on.
 
 ## Performance
 
-Performance depends on input, effort, CPU and enabled features. This release
-makes no speed or compression-ratio comparison claims. Dated measurements
-and their commands remain in [benchmarks/](https://github.com/imazen/zenflate/tree/main/benchmarks);
-consult each record for its commit and workload. A refreshed comparison suite
-is planned for a later release.
+Performance depends on input, effort, CPU and enabled features. The measured
+workloads, build settings and commands are in the
+[benchmark records](https://github.com/imazen/zenflate/tree/main/benchmarks).
 
 ## How it works
 
@@ -430,13 +250,11 @@ Developed with assistance from Claude (Anthropic) and Codex (OpenAI). Not all co
 
 ## License
 
-Dual-licensed: [AGPL-3.0](https://github.com/imazen/zenflate/blob/main/LICENSE-AGPL3) or [commercial](https://github.com/imazen/zenflate/blob/main/LICENSE-COMMERCIAL).
-
-See the license files for the applicable terms. Commercial licensing information
-is available at [Imazen](https://www.imazen.io/pricing).
+Zenflate is available under either the [MIT license](https://github.com/imazen/zenflate/blob/main/LICENSE-MIT) or the
+[Apache License, Version 2.0](https://github.com/imazen/zenflate/blob/main/LICENSE-APACHE), at your option.
 
 Upstream code from [ebiggers/libdeflate](https://github.com/ebiggers/libdeflate) is licensed under MIT.
-Our additions and improvements are dual-licensed (AGPL-3.0 or commercial) as above.
+The upstream copyright and permission notice is included in [LICENSE-LIBDEFLATE](https://github.com/imazen/zenflate/blob/main/LICENSE-LIBDEFLATE).
 
 ## Image tech I maintain
 

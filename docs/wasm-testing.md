@@ -4,7 +4,7 @@
 standalone test-only executable at opt-level 3 for wasm32-unknown-unknown.
 `just test-wasm nightly-2026-10-12 shared` additionally rebuilds std and
 panic_abort with atomics, bulk-memory, mutable-globals, simd128 and relaxed-simd,
-and links shared memory. Node 24.18.0 instantiates and calls the emitted `main`;
+and links shared memory. Node 24.23.0 instantiates and calls the emitted `main`;
 assertions trap on failure. The runner verifies shared memory for that mode.
 CI also runs current stable and nightly so compiler updates exercise this gate.
 

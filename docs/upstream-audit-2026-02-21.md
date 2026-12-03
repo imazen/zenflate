@@ -1,5 +1,8 @@
 # Upstream Bug Audit
 
+This dated audit records the regression coverage at the time. Check the links
+and test names against the current source when following up.
+
 Cross-reference of all known bugs from libdeflate, miniz_oxide, zlib-rs, flate2, and fdeflate
 issue trackers, checked against zenflate's codebase. Audit performed 2026-02-21.
 

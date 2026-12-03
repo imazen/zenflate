@@ -26,7 +26,7 @@ use crate::constants::*;
 use crate::error::CompressionError;
 use crate::matchfinder::MATCHFINDER_WINDOW_SIZE;
 use crate::matchfinder::bt::{BT_MATCHFINDER_REQUIRED_NBYTES, LzMatch};
-use crate::matchfinder::fast_ht::{FAST_HT_REQUIRED_NBYTES, FastHtMatchfinder};
+use crate::matchfinder::fast_ht::{self, FAST_HT_REQUIRED_NBYTES, FastHtMatchfinder, FastHtTable};
 use crate::matchfinder::hc::HcMatchfinder;
 use crate::matchfinder::ht::{HT_MATCHFINDER_REQUIRED_NBYTES, HtMatchfinder};
 use crate::matchfinder::lz_hash;
@@ -692,13 +692,13 @@ pub struct Compressor {
     /// Sequence store for greedy/lazy/lazy2/fastest strategies.
     sequences: Vec<Sequence>,
     /// Turbo matchfinder for StaticTurbo/Turbo strategies.
-    turbo_mf: Option<Box<TurboMatchfinder>>,
+    turbo_mf: Option<TurboMatchfinder>,
     /// FastHt matchfinder for the FastHt strategy.
-    fast_ht_mf: Option<Box<FastHtMatchfinder>>,
+    fast_ht_mf: Option<Box<FastHtTable>>,
     /// Hash table matchfinder for HtGreedy strategy (libdeflate L1 compat).
-    ht_mf: Option<Box<HtMatchfinder>>,
+    ht_mf: Option<HtMatchfinder>,
     /// Hash chains matchfinder for Greedy/Lazy/Lazy2 strategies.
-    hc_mf: Option<Box<HcMatchfinder>>,
+    hc_mf: Option<HcMatchfinder>,
     /// Near-optimal state for the NearOptimal strategy.
     near_optimal: Option<Box<NearOptimalState>>,
     /// Full-optimal (Zopfli) state for the FullOptimal strategy.
@@ -754,8 +754,8 @@ pub struct CompressorSnapshot {
     freqs: DeflateFreqs,
     split_stats: BlockSplitStats,
     codes: DeflateCodes,
-    ht_mf: Option<Box<HtMatchfinder>>,
-    hc_mf: Option<Box<HcMatchfinder>>,
+    ht_mf: Option<HtMatchfinder>,
+    hc_mf: Option<HcMatchfinder>,
     incremental_pos: usize,
     incremental_base_offset: usize,
     incremental_bitbuf: u64,
@@ -779,8 +779,8 @@ impl Clone for CompressorSnapshot {
             freqs: self.freqs.clone(),
             split_stats: self.split_stats.clone(),
             codes: self.codes.clone(),
-            ht_mf: self.ht_mf.as_ref().map(|b| Box::new((**b).clone())),
-            hc_mf: self.hc_mf.as_ref().map(|b| Box::new((**b).clone())),
+            ht_mf: self.ht_mf.clone(),
+            hc_mf: self.hc_mf.clone(),
             incremental_pos: self.incremental_pos,
             incremental_base_offset: self.incremental_base_offset,
             incremental_bitbuf: self.incremental_bitbuf,
@@ -803,10 +803,10 @@ impl Clone for Compressor {
             codes: self.codes.clone(),
             static_codes: self.static_codes.clone(),
             sequences: self.sequences.clone(),
-            turbo_mf: self.turbo_mf.as_ref().map(|b| Box::new((**b).clone())),
-            fast_ht_mf: self.fast_ht_mf.as_ref().map(|b| Box::new((**b).clone())),
-            ht_mf: self.ht_mf.as_ref().map(|b| Box::new((**b).clone())),
-            hc_mf: self.hc_mf.as_ref().map(|b| Box::new((**b).clone())),
+            turbo_mf: self.turbo_mf.clone(),
+            fast_ht_mf: self.fast_ht_mf.clone(),
+            ht_mf: self.ht_mf.clone(),
+            hc_mf: self.hc_mf.clone(),
             near_optimal: self.near_optimal.as_ref().map(|b| Box::new((**b).clone())),
             full_optimal: self.full_optimal.as_ref().map(|b| Box::new((**b).clone())),
             png_mf: self.png_mf.clone(),
@@ -880,23 +880,23 @@ impl Compressor {
             sequences: alloc::vec![Sequence::default(); seq_capacity],
             turbo_mf: match strategy {
                 InternalStrategy::StaticTurbo | InternalStrategy::Turbo => {
-                    Some(Box::new(TurboMatchfinder::new()))
+                    Some(TurboMatchfinder::new())
                 }
                 _ => None,
             },
             fast_ht_mf: if strategy == InternalStrategy::FastHt {
-                Some(Box::new(FastHtMatchfinder::new()))
+                Some(fast_ht::new_table())
             } else {
                 None
             },
             ht_mf: if strategy == InternalStrategy::HtGreedy {
-                Some(Box::new(HtMatchfinder::new()))
+                Some(HtMatchfinder::new())
             } else {
                 None
             },
             hc_mf: match strategy {
                 InternalStrategy::Greedy | InternalStrategy::Lazy | InternalStrategy::Lazy2 => {
-                    Some(Box::new(HcMatchfinder::new()))
+                    Some(HcMatchfinder::new())
                 }
                 _ => None,
             },
@@ -963,8 +963,8 @@ impl Compressor {
             freqs: self.freqs.clone(),
             split_stats: self.split_stats.clone(),
             codes: self.codes.clone(),
-            ht_mf: self.ht_mf.as_ref().map(|b| Box::new((**b).clone())),
-            hc_mf: self.hc_mf.as_ref().map(|b| Box::new((**b).clone())),
+            ht_mf: self.ht_mf.clone(),
+            hc_mf: self.hc_mf.clone(),
             incremental_pos: self.incremental_pos,
             incremental_base_offset: self.incremental_base_offset,
             incremental_bitbuf: self.incremental_bitbuf,
@@ -2584,7 +2584,7 @@ impl Compressor {
             .fast_ht_mf
             .take()
             .expect("fast_ht_mf is present between calls");
-        let result = self.compress_fast_ht_inner(&mut mf, os, input, stop);
+        let result = self.compress_fast_ht_inner(FastHtMatchfinder::new(&mut mf), os, input, stop);
         // Restore on every path: an early return (stop, full output) must
         // leave the compressor reusable.
         self.fast_ht_mf = Some(mf);
@@ -2593,7 +2593,7 @@ impl Compressor {
 
     fn compress_fast_ht_inner(
         &mut self,
-        mf: &mut FastHtMatchfinder,
+        mut mf: FastHtMatchfinder<'_>,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
         stop: Option<&dyn enough::Stop>,
@@ -4131,6 +4131,37 @@ pub(crate) fn zlib_header(level: CompressionLevel) -> [u8; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn matchfinders_fit_on_a_small_thread_stack() {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let input = b"compressor construction and cloning on a small thread stack";
+                for level in [
+                    CompressionLevel::new(1),
+                    CompressionLevel::new(7),
+                    CompressionLevel::new(10),
+                    CompressionLevel::libdeflate(1),
+                ] {
+                    let mut compressor = Compressor::new(level);
+                    let mut clone = compressor.clone();
+                    let mut original = [0; 128];
+                    let mut copied = [0; 128];
+                    let original_len = compressor
+                        .deflate_compress(input, &mut original, enough::Unstoppable)
+                        .unwrap();
+                    let copied_len = clone
+                        .deflate_compress(input, &mut copied, enough::Unstoppable)
+                        .unwrap();
+                    assert_eq!(&original[..original_len], &copied[..copied_len]);
+                }
+            })
+            .expect("create small-stack test thread")
+            .join()
+            .expect("compress on a small thread stack");
+    }
 
     #[test]
     fn test_compress_level0_empty() {

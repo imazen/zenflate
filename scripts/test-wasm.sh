@@ -10,7 +10,7 @@ rustc "+$toolchain" -Vv
 manifest=tools/wasm-check/Cargo.toml
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/tools/wasm-check/target}/$toolchain-$mode"
 mkdir -p "$CARGO_TARGET_DIR"
-export CARGO_TARGET_DIR="$(cd "$CARGO_TARGET_DIR" && pwd)"
+CARGO_TARGET_DIR="$(cd "$CARGO_TARGET_DIR" && pwd)"
 export ZENFLATE_EXPECTED_BYTES="$CARGO_TARGET_DIR/scalar-encoded.bin"
 # Compile and execute our scalar implementation with independent test-only oracles.
 env -u RUSTFLAGS cargo "+$toolchain" run --locked --manifest-path "$manifest" --release --no-default-features
@@ -18,7 +18,7 @@ export RUSTFLAGS='-C target-feature=+bulk-memory,+mutable-globals,+simd128,+rela
 args=()
 if [[ "$mode" == shared ]]; then
   export RUSTFLAGS="$RUSTFLAGS,+atomics -C link-arg=--shared-memory -C link-arg=--max-memory=1073741824"
-  args=(-Z build-std=std,panic_abort)
+  args=(-Z 'build-std=std,panic_abort')
 fi
 # Build the entire default-feature library as well as the executable (no thread spawn).
 cargo "+$toolchain" build --locked --release --lib --target wasm32-unknown-unknown "${args[@]}"

@@ -25,8 +25,8 @@ use super::{
     HUFFDEC_EXCEPTIONAL, HUFFDEC_LITERAL, HUFFDEC_SUBTABLE_POINTER, LITLEN_DECODE_RESULTS,
     LITLEN_TABLEBITS, OFFSET_DECODE_RESULTS, OFFSET_TABLEBITS, PRECODE_DECODE_RESULTS,
     PRECODE_TABLEBITS, ZLIB_CINFO_32K_WINDOW, ZLIB_CM_DEFLATE, add_double_literals, bitmask,
-    build_decode_table, extract_varbits, extract_varbits8, put_lits, refill_bits, refill_bits_fast,
-    table_lookup, wants_double_literals,
+    build_decode_table, build_litlen_decode_table_with_doubles, extract_varbits, extract_varbits8,
+    put_lits, refill_bits, refill_bits_fast, table_lookup, wants_double_literals,
 };
 
 /// x86-64-v3 (AVX2, BMI1/2) build of the streaming decode loop: variable
@@ -757,7 +757,11 @@ impl<S: InputSource> StreamDecompressor<S> {
                     self.parse_wrapper_header()?;
                 }
                 StreamState::BlockHeader => {
-                    self.fill_input().map_err(StreamError::Source)?;
+                    // Only compact/refill when staged input is low (parse_block_header
+                    // reads at most 8 bytes, and segment_end checks exhaustion).
+                    if self.input_len - self.input_pos < 16 {
+                        self.fill_input().map_err(StreamError::Source)?;
+                    }
                     if self.segment_end
                         && self.input_pos >= self.input_len
                         && self.bitsleft as usize == 8 * self.overread_count
@@ -775,7 +779,10 @@ impl<S: InputSource> StreamDecompressor<S> {
                     num_explicit_precode_lens,
                     precode_idx,
                 } => {
-                    self.fill_input().map_err(StreamError::Source)?;
+                    // At most 18 * 3 = 54 bits (7 bytes) read in a single refill_bits call.
+                    if self.input_len - self.input_pos < 16 {
+                        self.fill_input().map_err(StreamError::Source)?;
+                    }
                     self.parse_dynamic_precode_lens(
                         num_litlen_syms,
                         num_offset_syms,
@@ -787,7 +794,10 @@ impl<S: InputSource> StreamDecompressor<S> {
                     num_litlen_syms,
                     num_offset_syms,
                 } => {
-                    self.fill_input().map_err(StreamError::Source)?;
+                    // At most 320 code lengths * 7 bits = 280 bytes + refill margin.
+                    if self.input_len - self.input_pos < 512 {
+                        self.fill_input().map_err(StreamError::Source)?;
+                    }
                     self.parse_dynamic_code_lengths(num_litlen_syms, num_offset_syms)?;
                 }
                 StreamState::CompressedData => {
@@ -1176,21 +1186,36 @@ impl<S: InputSource> StreamDecompressor<S> {
             return Err(bad.into());
         }
 
-        if !build_decode_table(
-            &mut self.inner.litlen_decode_table,
-            &self.inner.lens,
-            num_litlen_syms,
-            &LITLEN_DECODE_RESULTS,
-            LITLEN_TABLEBITS,
-            15,
-            &mut self.inner.sorted_syms,
-            Some(&mut self.inner.litlen_tablebits),
-        ) {
+        let mut any_doubles = false;
+        let ok = if wants_double_literals(self.input_len) {
+            build_litlen_decode_table_with_doubles(
+                &mut self.inner.litlen_decode_table,
+                &self.inner.lens,
+                num_litlen_syms,
+                &LITLEN_DECODE_RESULTS,
+                LITLEN_TABLEBITS,
+                15,
+                &mut self.inner.sorted_syms,
+                &mut self.inner.litlen_tablebits,
+                &mut any_doubles,
+            )
+        } else {
+            build_decode_table(
+                &mut self.inner.litlen_decode_table,
+                &self.inner.lens,
+                num_litlen_syms,
+                &LITLEN_DECODE_RESULTS,
+                LITLEN_TABLEBITS,
+                15,
+                &mut self.inner.sorted_syms,
+                Some(&mut self.inner.litlen_tablebits),
+            )
+        };
+        if !ok {
             return Err(bad.into());
         }
-        // Double literals are added once enough input is staged.
-        self.doubles_pending = true;
-        self.inner.litlen_doubles = false;
+        self.doubles_pending = false;
+        self.inner.litlen_doubles = any_doubles;
 
         self.state = StreamState::CompressedData;
         Ok(())

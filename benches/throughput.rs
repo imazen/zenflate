@@ -9,6 +9,8 @@
 use zenbench::criterion_compat::*;
 use zenbench::{criterion_group, criterion_main};
 
+mod support;
+
 // ---------------------------------------------------------------------------
 // Test data generators
 // ---------------------------------------------------------------------------
@@ -578,10 +580,8 @@ fn bench_stream_decompress(c: &mut Criterion) {
 // Harness
 // ---------------------------------------------------------------------------
 
-// Cargo invokes harness=false benches without --test on this toolchain.
-// Debug builds smoke-test every arm; release builds retain full measurements.
 fn configure_test_mode(c: &mut Criterion) {
-    if cfg!(debug_assertions) || std::env::args().any(|arg| arg == "--test") {
+    if support::smoke_test() {
         c.sample_size(1);
     }
 }

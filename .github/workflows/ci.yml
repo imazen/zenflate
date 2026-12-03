@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -27,6 +28,7 @@ jobs:
   # ==========================================================================
   conformance:
     name: Conformance (full)
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -46,6 +48,7 @@ jobs:
   # ==========================================================================
   test:
     name: Test (${{ matrix.name }})
+    if: github.repository_owner == 'imazen'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -96,6 +99,7 @@ jobs:
   # ==========================================================================
   test-i686:
     name: Test i686
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     env:
       CROSS_CONTAINER_OPTS: --security-opt seccomp=unconfined
@@ -132,6 +136,7 @@ jobs:
   # ==========================================================================
   wasm:
     name: WASM (wasm32-wasip1)
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -158,6 +163,7 @@ jobs:
 
   wasm-execute:
     name: Execute WASM (${{ matrix.toolchain }}, ${{ matrix.mode }})
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -174,9 +180,9 @@ jobs:
           toolchain: ${{ matrix.toolchain }}
           targets: wasm32-unknown-unknown
           components: rust-src
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
-          node-version: 24.18.0
+          node-version: 24.23.0
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: . -> tools/wasm-check/target
@@ -189,6 +195,7 @@ jobs:
   # ==========================================================================
   clippy:
     name: Clippy
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -202,13 +209,17 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Verify packaged crate
+        run: cargo package --locked
 
   # ==========================================================================
   # Format check
   # ==========================================================================
   fmt:
     name: Format
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -219,7 +230,7 @@ jobs:
           components: rustfmt
 
       - name: Format check
-        run: cargo fmt --all -- --check
+        run: cargo fmt -p zenflate -- --check
 
 
   # ==========================================================================
@@ -227,6 +238,7 @@ jobs:
   # ==========================================================================
   bench-check:
     name: Bench compile (${{ matrix.name }})
+    if: github.repository_owner == 'imazen'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -254,6 +266,7 @@ jobs:
   # ==========================================================================
   msrv:
     name: MSRV
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -272,6 +285,7 @@ jobs:
   # ==========================================================================
   coverage:
     name: Coverage
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:

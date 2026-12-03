@@ -36,30 +36,30 @@ const SKIP_UPDATE_LIMIT: u32 = 3;
 /// Hash order constant, exported for callers that precompute hashes.
 pub(crate) const FAST_HT_MATCHFINDER_HASH_ORDER: u32 = FAST_HT_HASH_ORDER;
 
-/// 2-entry hash table matchfinder with limited skip updates.
-///
-/// Each bucket stores two positions (i16). Provides better match quality
-/// than the turbo matchfinder while still being faster than hash chains
-/// due to limited hash updates on skips.
-#[derive(Clone)]
-pub(crate) struct FastHtMatchfinder {
-    hash_tab: alloc::boxed::Box<[[i16; BUCKET_SIZE]; NUM_BUCKETS]>,
+pub(crate) type FastHtTable = [[i16; BUCKET_SIZE]; NUM_BUCKETS];
+
+pub(crate) fn new_table() -> alloc::boxed::Box<FastHtTable> {
+    boxed_array([super::MATCHFINDER_INITVAL; BUCKET_SIZE])
 }
 
-impl FastHtMatchfinder {
-    /// Create and initialize a new FastHtMatchfinder.
-    pub fn new() -> Self {
-        Self {
-            hash_tab: boxed_array([super::MATCHFINDER_INITVAL; BUCKET_SIZE]),
-        }
+/// The 2-entry matchfinder operates directly on the selected table.
+pub(crate) struct FastHtMatchfinder<'a> {
+    hash_tab: &'a mut FastHtTable,
+}
+
+impl<'a> FastHtMatchfinder<'a> {
+    pub(crate) fn new(hash_tab: &'a mut FastHtTable) -> Self {
+        Self { hash_tab }
     }
 
     /// Initialize (reset) the matchfinder.
+    #[inline]
     pub fn init(&mut self) {
         matchfinder_init(self.hash_tab.as_flattened_mut());
     }
 
     /// Slide the window by MATCHFINDER_WINDOW_SIZE.
+    #[inline]
     fn slide_window(&mut self) {
         matchfinder_rebase(self.hash_tab.as_flattened_mut());
     }

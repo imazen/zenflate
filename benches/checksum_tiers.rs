@@ -19,6 +19,8 @@
 use zenbench::prelude::*;
 use zenflate::checksum::{adler32, crc32};
 
+mod support;
+
 #[cfg(target_arch = "aarch64")]
 type TierToken = archmage::NeonToken;
 #[cfg(target_arch = "x86_64")]
@@ -65,7 +67,7 @@ fn bench_checksums(suite: &mut Suite) {
         for (name, is_crc) in [("adler32", false), ("crc32", true)] {
             suite.compare(format!("{name}/{label}"), |g| {
                 g.throughput(Throughput::Bytes(n as u64));
-                if cfg!(debug_assertions) || std::env::args().any(|arg| arg == "--test") {
+                if support::smoke_test() {
                     let config = g.config();
                     config.min_rounds(1).max_rounds(1);
                     config.warmup_time(std::time::Duration::ZERO);
