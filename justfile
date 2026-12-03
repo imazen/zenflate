@@ -34,9 +34,9 @@ bench:
 bench-unchecked:
     cargo bench --features unchecked
 
-# Smoke-test every benchmark arm in debug mode (full corpus inputs).
+# Smoke-test every benchmark arm (full corpus inputs).
 bench-smoke:
-    cargo test --release --bench checksum_tiers --bench corpus --bench throughput -- --test
+    ZENFLATE_BENCH_SMOKE=1 cargo test --release --bench checksum_tiers --bench corpus --bench throughput
 
 # Run clippy (both feature sets)
 clippy:
@@ -168,9 +168,9 @@ miri-focused:
 
 # Required local publication checks; packaging verifies the distributable crate.
 release-check:
-    cargo test --all-targets --release -- --test
+    ZENFLATE_BENCH_SMOKE=1 cargo test --all-targets --release
     cargo test --doc
-    cargo semver-checks --baseline-version 0.4.0
+    cargo semver-checks --baseline-version 0.4.1
     cargo package
 
 # Repeatable safe/unchecked comparison on a fixed subset of vs_png inputs.

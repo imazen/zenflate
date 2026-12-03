@@ -587,9 +587,9 @@ Command: `just miri-focused`. run-heavy: rc=0, 540s, peak-RSS 1.76GiB.
 The Miri selector command uses a YAML block scalar: an unquoted `::` followed
 by a space was rejected by Actions; fixed in 73f1da7c and parsed locally.
 
-Release validation uses `cargo test --all-targets --release -- --test`: custom
-benchmark harnesses otherwise run full statistical measurements under Cargo test.
-Smoke mode retains every arm and full input, with one measurement round.
+Release validation sets `ZENFLATE_BENCH_SMOKE=1` on
+`cargo test --all-targets --release`. The benchmark targets retain every arm
+and full input, with one measurement round.
 The corpus bench now fetches gb82 through codec-corpus and fails on missing
 Canterbury, Silesia or photo inputs; its previous missing-cache path silently
 skipped the photo cases on this host.

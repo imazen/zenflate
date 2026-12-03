@@ -3,6 +3,7 @@ name: Fuzz
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   schedule:
     - cron: '0 3 * * *'
   workflow_dispatch:
@@ -19,6 +20,7 @@ concurrency:
 jobs:
   fuzz:
     name: Fuzz (${{ matrix.target }})
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -82,6 +84,7 @@ jobs:
 
   regression:
     name: Fuzz regression
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

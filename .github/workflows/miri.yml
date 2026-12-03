@@ -16,6 +16,7 @@ env:
 jobs:
   miri:
     name: Miri (unsafe soundness)
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     # Bound the focused interpreter suite; broad codec workloads run natively.
     timeout-minutes: 60
