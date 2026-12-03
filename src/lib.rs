@@ -17,6 +17,29 @@
 //!
 //! # Quick start
 //!
+//! One-shot helpers return a `Vec` for a whole gzip or zlib buffer.
+//! Compression requires `compress` and decompression requires `alloc`.
+//!
+//! ```
+//! # #[cfg(feature = "compress")]
+//! # {
+//! use zenflate::CompressionLevel;
+//!
+//! let data: &[u8] = b"Hello, World! Hello, World! Hello, World!";
+//!
+//! // Compress to gzip with the balanced preset (`zlib_*` variants share this shape).
+//! let compressed = zenflate::gzip_compress(data, CompressionLevel::balanced()).unwrap();
+//!
+//! // Decompress, capping output at 1 MiB to bound untrusted input.
+//! let restored = zenflate::gzip_decompress(&compressed, 1024 * 1024).unwrap();
+//! assert_eq!(restored, data);
+//! # }
+//! ```
+//!
+//! For incremental input, compressing into a caller-owned buffer, raw DEFLATE,
+//! streaming, parallel gzip, or cancellation, drive [`Compressor`] /
+//! [`Decompressor`] directly:
+//!
 //! ```
 //! use zenflate::{Compressor, CompressionLevel, Decompressor, Unstoppable};
 //!
@@ -190,3 +213,168 @@ pub use enough::{Stop, StopReason, Unstoppable};
 #[cfg(feature = "alloc")]
 pub use error::StreamError;
 pub use error::{CompressionError, DecompressionError};
+
+// ---------------------------------------------------------------------------
+// One-shot convenience functions
+// ---------------------------------------------------------------------------
+//
+#[cfg(all(feature = "alloc", not(feature = "std")))]
+use alloc::vec::Vec;
+
+/// Compress a whole buffer into a gzip stream in one call.
+///
+/// Wraps [`Compressor::gzip_compress`], sizing the output via
+/// [`Compressor::gzip_compress_bound`]. [`CompressionLevel::balanced()`] is a
+/// good default. Allocation failure for the output buffer returns
+/// [`CompressionError::InsufficientSpace`].
+///
+/// For incremental input, compressing into a caller-owned buffer, cancellation,
+/// or parallel gzip, drive [`Compressor`] directly.
+///
+/// ```
+/// use zenflate::CompressionLevel;
+///
+/// let original: &[u8] = b"the quick brown fox jumps over the lazy dog, again and again";
+///
+/// let compressed = zenflate::gzip_compress(original, CompressionLevel::balanced()).unwrap();
+/// let restored = zenflate::gzip_decompress(&compressed, 1024 * 1024).unwrap();
+///
+/// assert_eq!(restored, original);
+/// ```
+#[cfg(feature = "compress")]
+pub fn gzip_compress(data: &[u8], level: CompressionLevel) -> Result<Vec<u8>, CompressionError> {
+    let mut compressor = Compressor::new(level);
+    let mut out = zeroed_output(Compressor::gzip_compress_bound(data.len()))
+        .map_err(|_| CompressionError::InsufficientSpace)?;
+    let n = compressor.gzip_compress(data, &mut out, Unstoppable)?;
+    out.truncate(n);
+    Ok(out)
+}
+
+/// Decompress a whole gzip stream into a new `Vec` in one call.
+///
+/// Wraps [`Decompressor::gzip_decompress`]. If the decompressed length would
+/// exceed `max_output_size`, returns [`DecompressionError::OutputLimitExceeded`].
+/// The output buffer grows on demand up to this limit, subject to allocator
+/// rounding. Allocation failure returns [`DecompressionError::InsufficientSpace`].
+///
+/// ```
+/// # #[cfg(feature = "compress")]
+/// # {
+/// use zenflate::CompressionLevel;
+///
+/// let original: &[u8] = b"hello hello hello hello world world world";
+/// let compressed = zenflate::gzip_compress(original, CompressionLevel::fast()).unwrap();
+///
+/// let restored = zenflate::gzip_decompress(&compressed, 64 * 1024).unwrap();
+/// assert_eq!(restored, original);
+/// # }
+/// ```
+#[cfg(feature = "alloc")]
+pub fn gzip_decompress(data: &[u8], max_output_size: usize) -> Result<Vec<u8>, DecompressionError> {
+    decompress_oneshot(data, max_output_size, |d, input, out| {
+        d.gzip_decompress(input, out, Unstoppable)
+    })
+}
+
+/// Compress a whole buffer into a zlib stream in one call.
+///
+/// Wraps [`Compressor::zlib_compress`], sizing the output via
+/// [`Compressor::zlib_compress_bound`]. Allocation failure for the output
+/// buffer returns [`CompressionError::InsufficientSpace`].
+///
+/// For incremental input, compressing into a caller-owned buffer, or
+/// cancellation, drive [`Compressor`] directly.
+///
+/// ```
+/// use zenflate::CompressionLevel;
+///
+/// let original: &[u8] = b"the quick brown fox jumps over the lazy dog, again and again";
+///
+/// let compressed = zenflate::zlib_compress(original, CompressionLevel::balanced()).unwrap();
+/// let restored = zenflate::zlib_decompress(&compressed, 1024 * 1024).unwrap();
+///
+/// assert_eq!(restored, original);
+/// ```
+#[cfg(feature = "compress")]
+pub fn zlib_compress(data: &[u8], level: CompressionLevel) -> Result<Vec<u8>, CompressionError> {
+    let mut compressor = Compressor::new(level);
+    let mut out = zeroed_output(Compressor::zlib_compress_bound(data.len()))
+        .map_err(|_| CompressionError::InsufficientSpace)?;
+    let n = compressor.zlib_compress(data, &mut out, Unstoppable)?;
+    out.truncate(n);
+    Ok(out)
+}
+
+/// Decompress a whole zlib stream into a new `Vec` in one call.
+///
+/// Wraps [`Decompressor::zlib_decompress`]. If the decompressed length would
+/// exceed `max_output_size`, returns [`DecompressionError::OutputLimitExceeded`].
+/// The output buffer grows on demand up to this limit, subject to allocator
+/// rounding. Allocation failure returns [`DecompressionError::InsufficientSpace`].
+///
+/// ```
+/// # #[cfg(feature = "compress")]
+/// # {
+/// use zenflate::CompressionLevel;
+///
+/// let original: &[u8] = b"hello hello hello hello world world world";
+/// let compressed = zenflate::zlib_compress(original, CompressionLevel::fast()).unwrap();
+///
+/// let restored = zenflate::zlib_decompress(&compressed, 64 * 1024).unwrap();
+/// assert_eq!(restored, original);
+/// # }
+/// ```
+#[cfg(feature = "alloc")]
+pub fn zlib_decompress(data: &[u8], max_output_size: usize) -> Result<Vec<u8>, DecompressionError> {
+    decompress_oneshot(data, max_output_size, |d, input, out| {
+        d.zlib_decompress(input, out, Unstoppable)
+    })
+}
+
+/// Shared grow-and-retry driver for the one-shot decompressors.
+///
+#[cfg(feature = "alloc")]
+fn decompress_oneshot(
+    data: &[u8],
+    max_output_size: usize,
+    decode: impl Fn(
+        &mut Decompressor,
+        &[u8],
+        &mut [u8],
+    ) -> Result<DecompressOutcome, DecompressionError>,
+) -> Result<Vec<u8>, DecompressionError> {
+    let mut decompressor = Decompressor::new().with_max_output_size(Some(max_output_size));
+    // Heuristic start: ~4x the input (decompression expands), but never larger
+    // than the ceiling.
+    let cap = max_output_size.min(data.len().saturating_mul(4).max(64));
+    let mut out = zeroed_output(cap).map_err(|_| DecompressionError::InsufficientSpace)?;
+    loop {
+        match decode(&mut decompressor, data, &mut out) {
+            Ok(outcome) => {
+                out.truncate(outcome.output_written);
+                return Ok(out);
+            }
+            Err(DecompressionError::InsufficientSpace) => {
+                if out.len() == max_output_size {
+                    // Filled the whole ceiling and the stream still wants more.
+                    return Err(DecompressionError::OutputLimitExceeded);
+                }
+                let cap = out.len().saturating_mul(2).min(max_output_size);
+                // Reserve explicitly so Vec's amortized growth does not round past the limit.
+                out.try_reserve_exact(cap - out.len())
+                    .map_err(|_| DecompressionError::InsufficientSpace)?;
+                out.resize(cap, 0);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+fn zeroed_output(len: usize) -> Result<Vec<u8>, alloc::collections::TryReserveError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)?;
+    out.resize(len, 0);
+    Ok(out)
+}

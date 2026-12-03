@@ -6,6 +6,12 @@
 
 (none)
 
+### Added
+
+- Whole-buffer `gzip_compress`, `zlib_compress`, `gzip_decompress`, and
+  `zlib_decompress` helpers return an owned buffer. The decompression helpers
+  require an explicit maximum output size.
+
 ### Changed
 
 - Update `archmage` dependency floor to 0.9.33.

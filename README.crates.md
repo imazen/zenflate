@@ -32,6 +32,11 @@ assert_eq!(&out[..r.output_written], data);
 Need gzip/zlib framing, streaming, parallel gzip, cancellation, or fine-grained
 effort control? Those are covered below.
 
+The development branch also provides `gzip_compress` and `zlib_compress`
+with `compress` enabled, and `gzip_decompress` and `zlib_decompress` with
+`alloc` enabled. These helpers return an owned buffer. The decompression
+helpers take a maximum output size in bytes.
+
 ## Usage
 
 ### Compress

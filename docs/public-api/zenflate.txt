@@ -6,31 +6,31 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenflate.txt 231 lines (supported surface) | zenflate.features.txt 19 added (features: alloc,avx512,compress,scan,simd,std,threads,unchecked) | zenflate.internal.txt 13 lines (13 hidden + 0 excluded-feature)
+# files: zenflate.txt 235 lines (supported surface) | zenflate.features.txt 19 added (features: alloc,avx512,compress,scan,simd,std,threads,unchecked) | zenflate.internal.txt 13 lines (13 hidden + 0 excluded-feature)
 
 ## summary
 #
 #   pub modules                                 7
 #   pub types (struct/enum/trait/alias)        32
 #   pub consts/statics                          2
-#   free functions                              8
+#   free functions                             12
 #   inherent methods                          144
 #   struct fields                               4
 #   enum variants                              28
 #   re-exports                                  3
-#   trait roster entries (type × trait)        64
+#   trait roster entries (type × trait)        94
 #   auto-trait-complete types                  11
 #   auto-trait exceptions                       4
 #
 # per-module pub lines:
-#   (root)                           77
+#   (root)                           81
 #   checksum                          6
 #   compress                         55
 #   decompress                       60
 #   error                            14
 #   png                              16
 
-## items (209 lines)
+## items (213 lines)
 
 pub mod zenflate
 pub use Stop
@@ -241,26 +241,30 @@ pub fn adler32(u32, &[u8]) -> u32 [also: checksum]
 pub fn adler32_combine(u32, u32, usize) -> u32 [also: checksum]
 pub fn crc32(u32, &[u8]) -> u32 [also: checksum]
 pub fn crc32_combine(u32, u32, usize) -> u32 [also: checksum]
+pub fn gzip_compress(&[u8], compress::CompressionLevel) -> core::result::Result<alloc::vec::Vec<u8>, error::CompressionError>
+pub fn gzip_decompress(&[u8], usize) -> core::result::Result<alloc::vec::Vec<u8>, error::DecompressionError>
+pub fn zlib_compress(&[u8], compress::CompressionLevel) -> core::result::Result<alloc::vec::Vec<u8>, error::CompressionError>
+pub fn zlib_decompress(&[u8], usize) -> core::result::Result<alloc::vec::Vec<u8>, error::DecompressionError>
 
 ## trait impls (17 types)
 
 &[u8]: decompress::streaming::InputSource
-Adler32Hasher: Clone, Debug, Default, Hasher
-Crc32Hasher: Clone, Debug, Default, Hasher
-compress::CompressionLevel: Clone, Copy, Debug, Default, Eq, Hash, PartialEq
-compress::Compressor: Clone, Debug, Default
-compress::CompressorSnapshot: Clone, Debug
-decompress::ChecksumPolicy: Clone, Copy, Debug, Default, Eq, Hash, PartialEq
-decompress::DecompressOutcome: Clone, Copy, Debug, Eq, Hash, PartialEq
-decompress::Decompressor: Debug, Default
-decompress::streaming::BufReadSource<R>: Debug, decompress::streaming::InputSource
-decompress::streaming::StreamDecompressor<S>: Debug
+Adler32Hasher: Clone, Debug, Default, Forget, Hasher, Move
+Crc32Hasher: Clone, Debug, Default, Forget, Hasher, Move
+compress::CompressionLevel: Clone, Copy, Debug, Default, Eq, Forget, Hash, Move, PartialEq
+compress::Compressor: Clone, Debug, Default, Forget, Move
+compress::CompressorSnapshot: Clone, Debug, Forget, Move
+decompress::ChecksumPolicy: Clone, Copy, Debug, Default, Eq, Forget, Hash, Move, PartialEq
+decompress::DecompressOutcome: Clone, Copy, Debug, Eq, Forget, Hash, Move, PartialEq
+decompress::Decompressor: Debug, Default, Forget, Move
+decompress::streaming::BufReadSource<R>: Debug, Forget, Move, decompress::streaming::InputSource
+decompress::streaming::StreamDecompressor<S>: Debug, Forget, Move
 decompress::streaming::StreamDecompressor<decompress::streaming::BufReadSource<R>>: BufRead, Read
-error::CompressionError: Clone, Copy, Debug, Display, Eq, Error, From<enough::reason::StopReason>, PartialEq
-error::DecompressionError: Clone, Copy, Debug, Display, Eq, Error, From<enough::reason::StopReason>, PartialEq
-error::StreamError<E>: Debug, Display, Error, From<error::DecompressionError>
-png::StripCompressor: Clone, Debug
-png::StripDecoder<S>: Debug
+error::CompressionError: Clone, Copy, Debug, Display, Eq, Error, Forget, From<enough::reason::StopReason>, Move, PartialEq
+error::DecompressionError: Clone, Copy, Debug, Display, Eq, Error, Forget, From<enough::reason::StopReason>, Move, PartialEq
+error::StreamError<E>: Debug, Display, Error, Forget, From<error::DecompressionError>, Move
+png::StripCompressor: Clone, Debug, Forget, Move
+png::StripDecoder<S>: Debug, Forget, Move
 
 ## auto traits
 
