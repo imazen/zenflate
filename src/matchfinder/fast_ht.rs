@@ -95,14 +95,11 @@ impl<'a> FastHtMatchfinder<'a> {
 
         let hash = *next_hash as usize;
 
-        // Precompute next hash and prefetch
-        if in_next + 5 <= input.len() {
-            *next_hash = lz_hash(load_u32_le(input, in_next + 1), FAST_HT_HASH_ORDER);
-            prefetch(&self.hash_tab[*next_hash as usize]);
-        }
-
-        // Load 4 bytes at current position for quick comparison
-        let seq = load_u32_le(input, in_next);
+        // The caller supplies at least five bytes, enough for both hashes.
+        let lookahead = &input[in_next..in_next + FAST_HT_REQUIRED_NBYTES as usize];
+        *next_hash = lz_hash(load_u32_le(lookahead, 1), FAST_HT_HASH_ORDER);
+        prefetch(&self.hash_tab[*next_hash as usize]);
+        let seq = load_u32_le(lookahead, 0);
 
         // 2-entry hand-unrolled search (same as HtMatchfinder)
         let cur_node = self.hash_tab[hash][0] as i32;
@@ -180,8 +177,8 @@ impl<'a> FastHtMatchfinder<'a> {
             return;
         }
 
-        let in_end = input.len();
-        if (count + FAST_HT_REQUIRED_NBYTES) as usize > in_end - in_next {
+        let remaining = input.len() - in_next;
+        if count as usize > remaining.saturating_sub(FAST_HT_REQUIRED_NBYTES as usize) {
             return;
         }
 
@@ -204,9 +201,7 @@ impl<'a> FastHtMatchfinder<'a> {
                 pos += 1;
                 cur_pos += 1;
                 remaining -= 1;
-                if pos + 4 <= in_end {
-                    hash = lz_hash(load_u32_le(input, pos), FAST_HT_HASH_ORDER) as usize;
-                }
+                hash = lz_hash(load_u32_le(input, pos), FAST_HT_HASH_ORDER) as usize;
             }
             prefetch(&self.hash_tab[hash]);
             *next_hash = hash as u32;
@@ -220,26 +215,20 @@ impl<'a> FastHtMatchfinder<'a> {
             // Middle position
             let mid = count / 2;
             let mid_pos = in_next + mid as usize;
-            if mid_pos + 4 <= in_end {
-                let mid_hash = lz_hash(load_u32_le(input, mid_pos), FAST_HT_HASH_ORDER) as usize;
-                self.hash_tab[mid_hash][1] = self.hash_tab[mid_hash][0];
-                self.hash_tab[mid_hash][0] = (cur_pos + mid as i32) as i16;
-            }
+            let mid_hash = lz_hash(load_u32_le(input, mid_pos), FAST_HT_HASH_ORDER) as usize;
+            self.hash_tab[mid_hash][1] = self.hash_tab[mid_hash][0];
+            self.hash_tab[mid_hash][0] = (cur_pos + mid as i32) as i16;
 
             // End position (last skipped byte)
             let end_pos = in_next + count as usize - 1;
-            if end_pos + 4 <= in_end {
-                let end_hash = lz_hash(load_u32_le(input, end_pos), FAST_HT_HASH_ORDER) as usize;
-                self.hash_tab[end_hash][1] = self.hash_tab[end_hash][0];
-                self.hash_tab[end_hash][0] = (cur_pos + count as i32 - 1) as i16;
-            }
+            let end_hash = lz_hash(load_u32_le(input, end_pos), FAST_HT_HASH_ORDER) as usize;
+            self.hash_tab[end_hash][1] = self.hash_tab[end_hash][0];
+            self.hash_tab[end_hash][0] = (cur_pos + count as i32 - 1) as i16;
 
             // Compute next_hash for the position after the skip
             let after_pos = in_next + count as usize;
-            if after_pos + 4 <= in_end {
-                *next_hash = lz_hash(load_u32_le(input, after_pos), FAST_HT_HASH_ORDER);
-                prefetch(&self.hash_tab[*next_hash as usize]);
-            }
+            *next_hash = lz_hash(load_u32_le(input, after_pos), FAST_HT_HASH_ORDER);
+            prefetch(&self.hash_tab[*next_hash as usize]);
         }
     }
 }

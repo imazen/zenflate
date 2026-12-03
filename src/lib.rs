@@ -37,10 +37,12 @@
 //! ```
 //!
 //! For incremental input, compressing into a caller-owned buffer, raw DEFLATE,
-//! streaming, parallel gzip, or cancellation, drive [`Compressor`] /
+//! streaming, parallel gzip, or cancellation, drive the [compressor][Compressor] or
 //! [`Decompressor`] directly:
 //!
 //! ```
+//! # #[cfg(feature = "compress")]
+//! # {
 //! use zenflate::{Compressor, CompressionLevel, Decompressor, Unstoppable};
 //!
 //! let data = b"Hello, World! Hello, World! Hello, World!";
@@ -58,6 +60,7 @@
 //!     .deflate_decompress(&compressed[..csize], &mut output, Unstoppable)
 //!     .unwrap();
 //! assert_eq!(&output[..result.output_written], &data[..]);
+//! # }
 //! ```
 //!
 //! # Compression levels
@@ -87,12 +90,16 @@
 //! | Feature | Default | Effect |
 //! |---------|---------|--------|
 //! | `std` | yes | `std::io::{Read, BufRead}` integration (`BufReadSource`) |
-//! | `alloc` | yes (via `std`) | Streaming decompression |
+//! | `alloc` | yes (via `std`) | Streaming and allocating gzip/zlib decompression |
 //! | `compress` | yes | [`Compressor` type][Compressor] / [`CompressionLevel` type][CompressionLevel] (implies `alloc`) |
 //! | `simd` | yes | Runtime-dispatched SIMD checksums + matchfinder multiversioning |
 //! | `avx512` | yes | AVX-512 SIMD tiers (implies `simd`) |
 //! | `threads` | yes | [`Compressor::gzip_compress_parallel()`][Compressor-gzip_compress_parallel] (implies `compress`) |
-//! | `unchecked` | no | Elide bounds checks in compression hot paths |
+//! | `scan` | no | Count-only stream inspection |
+//! | `unchecked` | no | Deprecated since 0.5.0. Uses unsafe unchecked accesses in some hot paths. |
+//!
+//! Remove `unchecked` from your dependency's feature list to use the safe
+//! implementation, which enforces `#![forbid(unsafe_code)]` in this crate.
 //!
 //! Buffer-to-buffer decompression and both checksums are always available,
 //! including `no_std` without `alloc`; the error types implement
