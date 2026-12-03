@@ -231,20 +231,15 @@ pub enum ChecksumPolicy {
 /// decode tables between calls for efficiency.
 ///
 /// ```
-/// use zenflate::{Compressor, CompressionLevel, Decompressor, Unstoppable};
+/// use zenflate::{Decompressor, Unstoppable};
 ///
-/// // Compress some data
-/// let data = b"The quick brown fox jumps over the lazy dog.";
-/// let mut c = Compressor::new(CompressionLevel::fastest());
-/// let bound = Compressor::deflate_compress_bound(data.len());
-/// let mut compressed = vec![0u8; bound];
-/// let csize = c.deflate_compress(data, &mut compressed, Unstoppable).unwrap();
-///
-/// // Decompress it back
-/// let mut d = Decompressor::new();
-/// let mut output = vec![0u8; data.len()];
-/// let result = d.deflate_decompress(&compressed[..csize], &mut output, Unstoppable).unwrap();
-/// assert_eq!(&output[..result.output_written], &data[..]);
+/// // A raw DEFLATE stream with a single stored block containing "hello".
+/// let compressed = b"\x01\x05\x00\xfa\xffhello";
+/// let mut output = [0; 5];
+/// let result = Decompressor::new()
+///     .deflate_decompress(compressed, &mut output, Unstoppable)
+///     .unwrap();
+/// assert_eq!(&output[..result.output_written], b"hello");
 /// ```
 pub struct Decompressor {
     pub(crate) precode_lens: [u8; DEFLATE_NUM_PRECODE_SYMS],

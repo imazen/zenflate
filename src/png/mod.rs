@@ -8,9 +8,9 @@
 //! concatenation stays one valid zlib stream that any serial decoder
 //! (including [`Decompressor`](crate::Decompressor)) reads.
 //!
-//! An encoder writes [`StripCompressor::zlib_header`], each strip from
-//! [`StripCompressor::compress`] in order, then the big-endian Adler-32 of
-//! all filtered rows. Per-strip checksums join with
+//! With the `compress` feature, an encoder writes the [zlib header][strip-zlib-header],
+//! each [compressed strip][strip-compress] in order, then the big-endian
+//! Adler-32 of all filtered rows. Per-strip checksums join with
 //! [`adler32_combine`](crate::adler32_combine), so each strip's checksum can
 //! be computed alongside its compression. The caller owns buffering and
 //! scheduling: a strip can be compressed as soon as its rows are filtered,
@@ -26,6 +26,8 @@
 //! pass, the strips decoded exactly as a serial decoder reads the stream.
 //!
 //! ```
+//! # #[cfg(feature = "compress")]
+//! # {
 //! use zenflate::png::StripCompressor;
 //! use zenflate::{CompressionLevel, Decompressor, Unstoppable, adler32, adler32_combine};
 //!
@@ -44,25 +46,19 @@
 //! let mut back = vec![0u8; 80_000];
 //! Decompressor::new().zlib_decompress(&z, &mut back, Unstoppable).unwrap();
 //! assert_eq!(back, strips.concat());
+//! # }
 //! ```
 //!
 //! Decoding the strips independently (each could run on its own thread):
 //!
 //! ```
-//! # use zenflate::png::StripCompressor;
-//! # use zenflate::{CompressionLevel, Unstoppable, adler32, adler32_combine};
 //! use zenflate::png::StripDecoder;
-//! # let strips: [&[u8]; 2] = [&[1u8; 40_000], &[2u8; 40_000]];
-//! # let mut c = StripCompressor::new(CompressionLevel::png(4));
-//! # let mut z = c.zlib_header().to_vec();
-//! # let mut starts = vec![];
-//! # for (k, strip) in strips.iter().enumerate() {
-//! #     let mut out = vec![0u8; StripCompressor::bound(strip.len())];
-//! #     let n = c.compress(strip, k + 1 == strips.len(), &mut out, Unstoppable).unwrap();
-//! #     starts.push(z.len());
-//! #     z.extend_from_slice(&out[..n]);
-//! # }
-//! # z.extend_from_slice(&adler32(1, &strips.concat()).to_be_bytes());
+//! use zenflate::adler32_combine;
+//! # // Two independent stored strips, with a full-flush marker between them.
+//! # let z = b"\x78\x01\x00\x03\x00\xfc\xffabc\x00\x00\x00\xff\xff\
+//! #           \x01\x03\x00\xfc\xffdef\x08\x1e\x02\x56";
+//! # let starts = [2, 15];
+//! # let strips = [b"abc", b"def"];
 //! // `starts[k]` is where strip k's DEFLATE data begins in `z` (PNG's iDOT
 //! // chunk records it); the first strip also takes the 2-byte zlib header.
 //! let mut adler = 1;
@@ -88,6 +84,23 @@
 //! }
 //! assert_eq!(trailer, Some(adler));
 //! ```
+
+#![cfg_attr(
+    feature = "compress",
+    doc = r"
+
+[strip-zlib-header]: self::StripCompressor::zlib_header
+[strip-compress]: self::StripCompressor::compress
+"
+)]
+#![cfg_attr(
+    not(feature = "compress"),
+    doc = r"
+
+[strip-zlib-header]: https://docs.rs/zenflate/latest/zenflate/png/struct.StripCompressor.html#method.zlib_header
+[strip-compress]: https://docs.rs/zenflate/latest/zenflate/png/struct.StripCompressor.html#method.compress
+"
+)]
 
 use crate::decompress::streaming::{InputSource, StreamDecompressor};
 use crate::error::StreamError;
