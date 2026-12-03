@@ -25,6 +25,12 @@
   the same.
 - Update the minimum versions of `archmage` to 0.9.33 and `enough` to 0.4.5.
 
+### Deprecated
+
+- Deprecate the `unchecked` feature. Remove it from your dependency's feature
+  list to use the safe implementation. The feature remains available in 0.5.0
+  for existing users.
+
 ### Fixed
 
 - Fix corrupt compressed output on big-endian systems when `unchecked` is

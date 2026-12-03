@@ -1,6 +1,6 @@
 # zenflate [![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenflate/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/imazen/zenflate/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/zenflate?style=flat-square)](https://crates.io/crates/zenflate) [![lib.rs](https://img.shields.io/crates/v/zenflate?style=flat-square&label=lib.rs&color=blue)](https://lib.rs/crates/zenflate) [![docs.rs](https://img.shields.io/docsrs/zenflate?style=flat-square)](https://docs.rs/zenflate) [![Fuzz](https://img.shields.io/github/actions/workflow/status/imazen/zenflate/fuzz.yml?branch=main&style=flat-square&label=fuzz)](https://github.com/imazen/zenflate/actions/workflows/fuzz.yml) [![Downloads](https://img.shields.io/crates/d/zenflate?style=flat-square)](https://crates.io/crates/zenflate) [![Coverage](https://codecov.io/gh/imazen/zenflate/branch/main/graph/badge.svg)](https://codecov.io/gh/imazen/zenflate) [![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square)](#license) [![MSRV](https://img.shields.io/badge/MSRV-1.89-blue?style=flat-square)](https://doc.rust-lang.org/cargo/reference/manifest.html#the-rust-version-field)
 
-Pure Rust DEFLATE / zlib / gzip. Compression spans effort levels 0–200 (with a separate C libdeflate compatibility mode), with whole-buffer and streaming decompression plus SIMD Adler-32 / CRC-32. `#![forbid(unsafe_code)]` by default (with an opt-in `unchecked` fast path) and `no_std`-friendly: compression and streaming decompression require `alloc`, while whole-buffer decompression works without `alloc`. With `std`, the fixed-Huffman table cache allocates once per process.
+Pure Rust DEFLATE / zlib / gzip. Compression spans effort levels 0–200 (with a separate C libdeflate compatibility mode), with whole-buffer and streaming decompression plus SIMD Adler-32 / CRC-32. `#![forbid(unsafe_code)]` by default and `no_std`-friendly: compression and streaming decompression require `alloc`, while whole-buffer decompression works without `alloc`. With `std`, the fixed-Huffman table cache allocates once per process.
 
 ## Quick start
 
@@ -165,7 +165,10 @@ decompressor.gzip_decompress(compressed, &mut out, Unstoppable)?;
 | `avx512` | yes | AVX-512 SIMD tiers (implies `simd`) |
 | `threads` | yes | Parallel gzip (`gzip_compress_parallel`, implies `compress`); disable for thread-less `wasm32` |
 | `scan` | no | Count-only DEFLATE and zlib stream inspection without materializing decoded bytes |
-| `unchecked` | no | Elide bounds checks in compression hot paths |
+| `unchecked` | no | Deprecated since 0.5.0. Uses unsafe unchecked accesses in some hot paths. |
+
+Remove `unchecked` from your dependency's feature list to use the safe
+implementation.
 
 Decompression works in `no_std` without `alloc`; all state is stack-allocated.
 
@@ -214,11 +217,8 @@ zenflate pulls in techniques from several other projects and adds original work:
   for PNG filter selection).
 - **Cancellation** via the `Stop` trait for cooperative interruption.
 
-Safe Rust throughout (`#![forbid(unsafe_code)]` by default), with an opt-in
-`unchecked` feature for bounds-check elimination in compression hot paths.
 SIMD acceleration for checksums (AVX2/AVX-512/PCLMULQDQ on x86, NEON/PMULL on
-aarch64, simd128 on WASM) via [archmage](https://crates.io/crates/archmage)
-with zero `unsafe`.
+aarch64, simd128 on WASM) uses [archmage](https://crates.io/crates/archmage).
 
 ### Acknowledgments
 

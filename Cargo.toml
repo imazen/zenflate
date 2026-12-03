@@ -52,6 +52,7 @@ compress = ["alloc"]
 simd = ["dep:archmage"]
 ## Wider AVX-512 checksum paths (implies simd).
 avx512 = ["simd", "archmage/avx512"]
+## Deprecated since 0.5.0. Omit this feature to use the safe code paths.
 unchecked = []
 ## Enable `gzip_compress_parallel` and threaded tests.
 ## Disable for wasm32 runtimes without thread support.

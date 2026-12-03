@@ -96,7 +96,10 @@
 //! | `avx512` | yes | AVX-512 SIMD tiers (implies `simd`) |
 //! | `threads` | yes | [`Compressor::gzip_compress_parallel()`][Compressor-gzip_compress_parallel] (implies `compress`) |
 //! | `scan` | no | Count-only stream inspection |
-//! | `unchecked` | no | Elide bounds checks in compression hot paths |
+//! | `unchecked` | no | Deprecated since 0.5.0. Uses unsafe unchecked accesses in some hot paths. |
+//!
+//! Remove `unchecked` from your dependency's feature list to use the safe
+//! implementation, which enforces `#![forbid(unsafe_code)]` in this crate.
 //!
 //! Buffer-to-buffer decompression and both checksums are always available,
 //! including `no_std` without `alloc`; the error types implement
