@@ -1,4 +1,4 @@
-# zenflate [![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenflate/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/imazen/zenflate/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/zenflate?style=flat-square)](https://crates.io/crates/zenflate) [![lib.rs](https://img.shields.io/crates/v/zenflate?style=flat-square&label=lib.rs&color=blue)](https://lib.rs/crates/zenflate) [![docs.rs](https://img.shields.io/docsrs/zenflate?style=flat-square)](https://docs.rs/zenflate) [![Fuzz](https://img.shields.io/github/actions/workflow/status/imazen/zenflate/fuzz.yml?branch=main&style=flat-square&label=fuzz)](https://github.com/imazen/zenflate/actions/workflows/fuzz.yml) [![Downloads](https://img.shields.io/crates/d/zenflate?style=flat-square)](https://crates.io/crates/zenflate) [![Coverage](https://codecov.io/gh/imazen/zenflate/branch/main/graph/badge.svg)](https://codecov.io/gh/imazen/zenflate) [![license](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20Commercial-blue?style=flat-square)](#license) [![MSRV](https://img.shields.io/badge/MSRV-1.89-blue?style=flat-square)](https://doc.rust-lang.org/cargo/reference/manifest.html#the-rust-version-field)
+# zenflate [![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenflate/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/imazen/zenflate/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/zenflate?style=flat-square)](https://crates.io/crates/zenflate) [![lib.rs](https://img.shields.io/crates/v/zenflate?style=flat-square&label=lib.rs&color=blue)](https://lib.rs/crates/zenflate) [![docs.rs](https://img.shields.io/docsrs/zenflate?style=flat-square)](https://docs.rs/zenflate) [![Fuzz](https://img.shields.io/github/actions/workflow/status/imazen/zenflate/fuzz.yml?branch=main&style=flat-square&label=fuzz)](https://github.com/imazen/zenflate/actions/workflows/fuzz.yml) [![Downloads](https://img.shields.io/crates/d/zenflate?style=flat-square)](https://crates.io/crates/zenflate) [![Coverage](https://codecov.io/gh/imazen/zenflate/branch/main/graph/badge.svg)](https://codecov.io/gh/imazen/zenflate) [![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square)](#license) [![MSRV](https://img.shields.io/badge/MSRV-1.89-blue?style=flat-square)](https://doc.rust-lang.org/cargo/reference/manifest.html#the-rust-version-field)
 
 Pure Rust DEFLATE / zlib / gzip. Compression spans effort levels 0–200 (with a separate C libdeflate compatibility mode), with whole-buffer and streaming decompression plus SIMD Adler-32 / CRC-32. `#![forbid(unsafe_code)]` by default (with an opt-in `unchecked` fast path) and `no_std`-friendly: compression and streaming decompression require `alloc`, while whole-buffer decompression works without `alloc`. With `std`, the fixed-Huffman table cache allocates once per process.
 
@@ -248,14 +248,11 @@ Developed with assistance from Claude (Anthropic) and Codex (OpenAI). Not all co
 
 ## License
 
-Dual-licensed: [AGPL-3.0](https://github.com/imazen/zenflate/blob/main/LICENSE-AGPL3) or [commercial](https://github.com/imazen/zenflate/blob/main/LICENSE-COMMERCIAL).
-
-Use zenflate under AGPLv3 or choose permissive-like commercial terms starting
-at $1, with pricing that scales with organization size and revenue. See
-[Imazen pricing](https://www.imazen.io/pricing) and the license files for terms.
+Zenflate is available under either the [MIT license](https://github.com/imazen/zenflate/blob/main/LICENSE-MIT) or the
+[Apache License, Version 2.0](https://github.com/imazen/zenflate/blob/main/LICENSE-APACHE), at your option.
 
 Upstream code from [ebiggers/libdeflate](https://github.com/ebiggers/libdeflate) is licensed under MIT.
-Our additions and improvements are dual-licensed (AGPL-3.0 or commercial) as above.
+The upstream copyright and permission notice is included in [LICENSE-LIBDEFLATE](https://github.com/imazen/zenflate/blob/main/LICENSE-LIBDEFLATE).
 
 ## Image tech I maintain
 

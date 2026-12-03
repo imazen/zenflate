@@ -16,6 +16,7 @@
 
 ### Changed
 
+- License zenflate under `MIT OR Apache-2.0`.
 - Reduce streaming inflate overhead on multi-block streams by refilling input
   staging only when a block header needs more bytes and building double-literal
   entries during dynamic Huffman table construction.

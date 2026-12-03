@@ -250,14 +250,11 @@ Developed with assistance from Claude (Anthropic) and Codex (OpenAI). Not all co
 
 ## License
 
-Dual-licensed: [AGPL-3.0](https://github.com/imazen/zenflate/blob/main/LICENSE-AGPL3) or [commercial](https://github.com/imazen/zenflate/blob/main/LICENSE-COMMERCIAL).
-
-Use zenflate under AGPLv3 or choose permissive-like commercial terms starting
-at $1, with pricing that scales with organization size and revenue. See
-[Imazen pricing](https://www.imazen.io/pricing) and the license files for terms.
+Zenflate is available under either the [MIT license](https://github.com/imazen/zenflate/blob/main/LICENSE-MIT) or the
+[Apache License, Version 2.0](https://github.com/imazen/zenflate/blob/main/LICENSE-APACHE), at your option.
 
 Upstream code from [ebiggers/libdeflate](https://github.com/ebiggers/libdeflate) is licensed under MIT.
-Our additions and improvements are dual-licensed (AGPL-3.0 or commercial) as above.
+The upstream copyright and permission notice is included in [LICENSE-LIBDEFLATE](https://github.com/imazen/zenflate/blob/main/LICENSE-LIBDEFLATE).
 
 ## Image tech I maintain
 
