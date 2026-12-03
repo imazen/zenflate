@@ -6,7 +6,7 @@
 //! cargo run --release --example stop_latency [-- MiB [level,...]]
 //! ```
 //! Level specs: `e<N>` = `CompressionLevel::new(N)`, `l<N>` = `libdeflate(N)`.
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use zenflate::{CompressionLevel, Compressor};
@@ -17,12 +17,11 @@ struct Meter {
 
 impl enough::Stop for Meter {
     fn check(&self) -> Result<(), enough::StopReason> {
-        let mut g = self.last.lock().unwrap();
+        let mut g = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         let gap = now.duration_since(g.0).as_secs_f64();
-        g.0 = now;
-        g.1 = g.1.max(gap);
-        g.2 += 1;
+        // Publish a complete sample after calculating all three fields.
+        *g = (now, g.1.max(gap), g.2 + 1);
         Ok(())
     }
 }
@@ -81,10 +80,10 @@ fn main() {
         let mut c = Compressor::new(level(&spec));
         let mut out = vec![0u8; Compressor::zlib_compress_bound(data.len())];
         let t0 = Instant::now();
-        *meter.last.lock().unwrap() = (t0, 0.0, 0);
+        *meter.last.lock().unwrap_or_else(PoisonError::into_inner) = (t0, 0.0, 0);
         c.zlib_compress(&data, &mut out, &meter).unwrap();
         let total = t0.elapsed().as_secs_f64();
-        let (last, worst, polls) = *meter.last.lock().unwrap();
+        let (last, worst, polls) = *meter.last.lock().unwrap_or_else(PoisonError::into_inner);
         let tail = last.elapsed().as_secs_f64();
         println!(
             "{spec:5} worst {:8.2}  polls {:7}  total {:9.1}",
