@@ -6,6 +6,8 @@
 
 (none)
 
+## [0.5.0] - 2026-12-03
+
 ### Added
 
 - Whole-buffer `gzip_compress`, `zlib_compress`, `gzip_decompress`, and
@@ -14,18 +16,29 @@
 
 ### Changed
 
-- Update `archmage` dependency floor to 0.9.33.
-
-- Update dependency floors (`enough` 0.4.5, `zenbench` 0.1.11, `zenutils-apidoc` 0.1.1) and pass `CROSS_CONTAINER_OPTS: --security-opt seccomp=unconfined` in the CI `test-i686` job.
-
-- Accept the archmage and magetypes 0.9.31 stable release.
-
-- Require archmage 0.9.31-beta.1 for SIMD dispatch; existing compression library tests and strict library lint pass (48980e54).
+- Reduce streaming inflate overhead on multi-block streams by refilling input
+  staging only when a block header needs more bytes and building double-literal
+  entries during dynamic Huffman table construction.
+- Reduce the amount of generated code for custom cancellation tokens across
+  compression, decompression and scanning. The public `Stop` signatures remain
+  the same.
+- Update the minimum versions of `archmage` to 0.9.33 and `enough` to 0.4.5.
 
 ### Fixed
 
 - Fix corrupt compressed output on big-endian systems when `unchecked` is
   enabled.
+- Allocate turbo and hash-table matchfinder storage directly on the heap and
+  keep the hash-chain tables together. This avoids stack overflows when
+  constructing compressors on threads with small stacks.
+- Restore builds with the optional `scan` feature after the cancellation refactor.
+
+### Development
+
+- Enable release-tag CI, guard jobs by repository owner and verify the crate
+  archive in CI. Keep the i686 container compatible with current hosts.
+- Ship a smaller crate archive by excluding developer examples. Move advanced
+  usage into a dedicated guide and document the `scan` feature in the README.
 
 ## [0.4.1] - 2026-10-13
 

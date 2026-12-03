@@ -1,6 +1,6 @@
 [package]
 name = "zenflate"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Pure Rust DEFLATE/zlib/gzip compression and decompression"
@@ -12,11 +12,12 @@ readme = "README.crates.md"
 exclude = [
     ".github/",
     ".gitignore",
+    "AGENTS.md",
     "CLAUDE.md",
     "CONTEXT-HANDOFF.md",
     "FEEDBACK.md",
-    "UPSTREAM-AUDIT.md",
     ".claude/",
+    ".agents/",
     ".superwork/",
     ".zenbench/",
     "copter-report/",
@@ -28,9 +29,10 @@ exclude = [
     "benchmarks/",
     "scripts/",
     "docs/",
+    "apidoc/",
+    "tools/",
     "tests/",
-    "examples/heap_*.rs",
-    "examples/profile_compress.rs",
+    "examples/",
     "fuzz/",
 ]
 
@@ -128,6 +130,14 @@ required-features = ["compress"]
 
 [[example]]
 name = "monotonicity_bench"
+required-features = ["compress"]
+
+[[example]]
+name = "png_inflate"
+required-features = ["compress"]
+
+[[example]]
+name = "png_ladder_pareto"
 required-features = ["compress"]
 
 [[example]]

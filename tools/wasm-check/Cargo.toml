@@ -13,7 +13,7 @@ simd = ["zenflate/simd", "zenflate/avx512"]
 [dependencies]
 zenflate = { path = "../..", default-features = false, features = ["std", "compress"] }
 miniz_oxide = "=0.9.1"
-crc32fast = "=1.5.2"
+crc32fast = "=1.5.6"
 simd-adler32 = "=0.3.10"
 
 [profile.release]
