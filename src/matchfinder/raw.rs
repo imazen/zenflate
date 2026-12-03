@@ -34,7 +34,8 @@ pub(crate) unsafe fn lz_extend_raw(
             let off = len as usize;
             let sw = core::ptr::read_unaligned(strptr.add(off) as *const u64);
             let mw = core::ptr::read_unaligned(matchptr.add(off) as *const u64);
-            let xor = sw ^ mw;
+            // Put the first input byte in the low bits for trailing_zeros.
+            let xor = (sw ^ mw).to_le();
             if xor != 0 {
                 len += xor.trailing_zeros() >> 3;
                 return len.min(max_len);
