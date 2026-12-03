@@ -22,43 +22,37 @@ const HC_HASH3_SIZE: usize = 1 << HC_MATCHFINDER_HASH3_ORDER;
 /// Number of entries in hash4_tab.
 const HC_HASH4_SIZE: usize = 1 << HC_MATCHFINDER_HASH4_ORDER;
 
+// Keep both hash tables and the chain links in a single heap allocation.
+const HASH4_START: usize = HC_HASH3_SIZE;
+const NEXT_START: usize = HASH4_START + HC_HASH4_SIZE;
+const TABLE_LEN: usize = NEXT_START + MATCHFINDER_WINDOW_SIZE as usize;
+
 /// Window mask for chain link indexing.
 const WINDOW_MASK: usize = MATCHFINDER_WINDOW_SIZE as usize - 1;
 
 /// Hash Chains matchfinder for levels 2-9.
 #[derive(Clone)]
 pub(crate) struct HcMatchfinder {
-    /// Hash table for length 3 matches (singleton entries).
-    hash3_tab: alloc::boxed::Box<[i16; HC_HASH3_SIZE]>,
-    /// Hash table for length 4+ matches (chain heads).
-    hash4_tab: alloc::boxed::Box<[i16; HC_HASH4_SIZE]>,
-    /// Chain links: next_tab[pos & WINDOW_MASK] = next position in chain.
-    next_tab: alloc::boxed::Box<[i16; MATCHFINDER_WINDOW_SIZE as usize]>,
+    tables: alloc::boxed::Box<[i16; TABLE_LEN]>,
 }
 
 impl HcMatchfinder {
     /// Create and initialize a new HcMatchfinder.
     pub fn new() -> Self {
         Self {
-            hash3_tab: boxed_array(super::MATCHFINDER_INITVAL),
-            hash4_tab: boxed_array(super::MATCHFINDER_INITVAL),
-            next_tab: boxed_array(super::MATCHFINDER_INITVAL),
+            tables: boxed_array(super::MATCHFINDER_INITVAL),
         }
     }
 
     /// Initialize (reset) the matchfinder for a new input buffer.
     pub fn init(&mut self) {
-        // Only hash tables need initialization; next_tab entries are written before read.
-        // But rebasing touches next_tab too, so we init everything for safety.
-        matchfinder_init(&mut self.hash3_tab[..]);
-        matchfinder_init(&mut self.hash4_tab[..]);
+        // Each chain link is written before the corresponding entry can be read.
+        matchfinder_init(&mut self.tables[..NEXT_START]);
     }
 
     /// Slide the window by MATCHFINDER_WINDOW_SIZE.
     fn slide_window(&mut self) {
-        matchfinder_rebase(&mut self.hash3_tab[..]);
-        matchfinder_rebase(&mut self.hash4_tab[..]);
-        matchfinder_rebase(&mut self.next_tab[..]);
+        matchfinder_rebase(&mut self.tables[..]);
     }
 
     /// Find the longest match longer than `best_len` bytes.
@@ -102,14 +96,14 @@ impl HcMatchfinder {
         let hash3 = next_hashes[0] as usize & (HC_HASH3_SIZE - 1);
         let hash4 = next_hashes[1] as usize & (HC_HASH4_SIZE - 1);
 
-        let cur_node3 = self.hash3_tab[hash3] as i32;
-        let mut cur_node4 = self.hash4_tab[hash4] as i32;
+        let cur_node3 = self.tables[hash3] as i32;
+        let mut cur_node4 = self.tables[HASH4_START + hash4] as i32;
 
         // Update hash3: replace singleton
-        self.hash3_tab[hash3] = cur_pos as i16;
+        self.tables[hash3] = cur_pos as i16;
         // Update hash4: prepend to chain
-        self.hash4_tab[hash4] = cur_pos as i16;
-        self.next_tab[cur_pos as usize & WINDOW_MASK] = cur_node4 as i16;
+        self.tables[HASH4_START + hash4] = cur_pos as i16;
+        self.tables[NEXT_START + (cur_pos as usize & WINDOW_MASK)] = cur_node4 as i16;
 
         // Precompute next hashes
         if in_next + 5 <= input.len() {
@@ -164,7 +158,7 @@ impl HcMatchfinder {
                     if best_len >= good_match {
                         depth_remaining = (depth_remaining >> 2).max(1);
                     }
-                    cur_node4 = self.next_tab[cur_node4 as usize & WINDOW_MASK] as i32;
+                    cur_node4 = self.tables[NEXT_START + (cur_node4 as usize & WINDOW_MASK)] as i32;
                     if cur_node4 <= cutoff || {
                         depth_remaining -= 1;
                         depth_remaining == 0
@@ -174,7 +168,7 @@ impl HcMatchfinder {
                     break; // Fall through to length 5+ search
                 }
 
-                cur_node4 = self.next_tab[cur_node4 as usize & WINDOW_MASK] as i32;
+                cur_node4 = self.tables[NEXT_START + (cur_node4 as usize & WINDOW_MASK)] as i32;
                 if cur_node4 <= cutoff || {
                     depth_remaining -= 1;
                     depth_remaining == 0
@@ -220,7 +214,7 @@ impl HcMatchfinder {
                 }
             }
 
-            cur_node4 = self.next_tab[cur_node4 as usize & WINDOW_MASK] as i32;
+            cur_node4 = self.tables[NEXT_START + (cur_node4 as usize & WINDOW_MASK)] as i32;
             if cur_node4 <= cutoff || {
                 depth_remaining -= 1;
                 depth_remaining == 0
@@ -261,9 +255,10 @@ impl HcMatchfinder {
             }
 
             // Insert current position: update hash3, prepend to hash4 chain
-            self.hash3_tab[hash3] = cur_pos as i16;
-            self.next_tab[cur_pos as usize & WINDOW_MASK] = self.hash4_tab[hash4];
-            self.hash4_tab[hash4] = cur_pos as i16;
+            self.tables[hash3] = cur_pos as i16;
+            self.tables[NEXT_START + (cur_pos as usize & WINDOW_MASK)] =
+                self.tables[HASH4_START + hash4];
+            self.tables[HASH4_START + hash4] = cur_pos as i16;
 
             pos += 1;
             cur_pos += 1;

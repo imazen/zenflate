@@ -1412,7 +1412,7 @@ impl Decompressor {
                 }
                 // Build litlen table (may overwrite lens via aliasing in C,
                 // but in Rust they're separate arrays so no issue)
-                let mut any_doubles = false;
+                self.litlen_doubles = false;
                 let ok = if wants_double_literals(input.len() - in_pos) {
                     build_litlen_decode_table_with_doubles(
                         &mut self.litlen_decode_table,
@@ -1423,7 +1423,7 @@ impl Decompressor {
                         15,
                         &mut self.sorted_syms,
                         &mut self.litlen_tablebits,
-                        &mut any_doubles,
+                        &mut self.litlen_doubles,
                     )
                 } else {
                     build_decode_table(
@@ -1440,7 +1440,6 @@ impl Decompressor {
                 if !ok {
                     return Err(bad);
                 }
-                self.litlen_doubles = any_doubles;
             } else if block_type == DEFLATE_BLOCKTYPE_UNCOMPRESSED {
                 // --- Uncompressed block ---
                 bitsleft -= 3;
