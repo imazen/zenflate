@@ -1281,7 +1281,7 @@ impl<S: InputSource> StreamDecompressor<S> {
             }
         }
 
-        let litlen_tablemask = bitmask(self.inner.litlen_tablebits);
+        let litlen_tablemask = bitmask(self.inner.litlen_tablebits) & bitmask(LITLEN_TABLEBITS);
         let out_fastloop_end = self.buffer.len().saturating_sub(FASTLOOP_MAX_BYTES_WRITTEN);
 
         // Outer loop: refills the staging buffer and re-enters the fastloop

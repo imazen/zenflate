@@ -11,7 +11,6 @@ pub use scan::{ScanError, ScanOutcome, deflate_scan, zlib_scan};
 
 use crate::checksum;
 use crate::error::DecompressionError;
-use enough::Stop;
 
 // ---------------------------------------------------------------------------
 // Decode table constants
@@ -725,8 +724,8 @@ pub(crate) fn put_lits(output: &mut [u8], pos: usize, entry: u32, doubles: bool)
 /// `pos + 1` must be in bounds: fastloop only.
 #[inline(always)]
 pub(crate) fn store_lits(output: &mut [u8], pos: usize, entry: u32) -> usize {
-    output[pos] = (entry >> 16) as u8;
-    output[pos + 1] = (entry >> 8) as u8;
+    let literals = [(entry >> 16) as u8, (entry >> 8) as u8];
+    output[pos..pos + 2].copy_from_slice(&literals);
     1 + ((entry >> 30) & 1) as usize
 }
 
@@ -991,8 +990,6 @@ fn build_decode_table_inner<const ADD_DOUBLES: bool>(
     }
 
     // Sort symbols by codeword length; also compute codespace_used
-    offsets[0] = 0;
-    offsets[1] = len_counts[0];
     let mut codespace_used: u32 = 0;
     for len in 1..max_codeword_len as usize {
         offsets[len + 1] = offsets[len] + len_counts[len];
@@ -1000,14 +997,16 @@ fn build_decode_table_inner<const ADD_DOUBLES: bool>(
     }
     codespace_used = (codespace_used << 1) + len_counts[max_codeword_len as usize];
 
+    // Zero-length symbols never appear in the decode table.
     for (sym, &cw_len) in lens.iter().enumerate().take(num_syms) {
-        let l = cw_len as usize;
-        sorted_syms[offsets[l] as usize] = sym as u16;
-        offsets[l] += 1;
+        if cw_len != 0 {
+            let l = cw_len as usize;
+            sorted_syms[offsets[l] as usize] = sym as u16;
+            offsets[l] += 1;
+        }
     }
 
-    let skip_unused = offsets[0] as usize;
-    let mut sorted_pos = skip_unused;
+    let mut sorted_pos = 0;
 
     let full_codespace = 1u32 << max_codeword_len;
 
@@ -1233,7 +1232,10 @@ impl Decompressor {
                 return oneshot_v4::core_v4(token, self, input, output, stop);
             }
         }
-        self.deflate_decompress_core_impl(input, output, stop)
+        match stop {
+            Some(stop) => self.deflate_decompress_core_impl(input, output, &stop),
+            None => self.deflate_decompress_core_impl(input, output, &enough::Unstoppable),
+        }
     }
 
     #[inline(always)]
@@ -1241,13 +1243,11 @@ impl Decompressor {
         &mut self,
         input: &[u8],
         output: &mut [u8],
-        stop: Option<&dyn enough::Stop>,
+        stop: &impl enough::Stop,
     ) -> Result<(usize, usize), DecompressionError> {
         // No x86-64-v3 build of this loop (unlike the streaming decoder):
         // measured 1.8-2.5% slower on Core Ultra 7 265K, while streaming
         // gained 3.5%. v4 is above.
-        // `stop` is `Option<&dyn Stop>` from `live()` at the entry points: a
-        // stop that can never fire is `None`, whose `check()` is a branch.
         let mut in_pos: usize = 0;
         let mut out_pos: usize = 0;
         let mut bitbuf: u64 = 0;
@@ -1365,18 +1365,14 @@ impl Decompressor {
                         bitbuf >>= 2;
                         bitsleft -= 2;
                         // Write up to 6 (safe: lens has overrun space)
-                        for j in 0..6 {
-                            self.lens[i + j] = rep_val;
-                        }
+                        self.lens[i..i + 6].fill(rep_val);
                         i += rep_count;
                     } else if presym == 17 {
                         // Repeat zero 3-10 times
                         let rep_count = 3 + (bitbuf & 7) as usize;
                         bitbuf >>= 3;
                         bitsleft -= 3;
-                        for j in 0..10 {
-                            self.lens[i + j] = 0;
-                        }
+                        self.lens[i..i + 10].fill(0);
                         i += rep_count;
                     } else {
                         // presym == 18: repeat zero 11-138 times
@@ -1496,7 +1492,9 @@ impl Decompressor {
             }
 
             // --- Fastloop + generic decode loop (literals and matches) ---
-            let litlen_tablemask = bitmask(self.litlen_tablebits);
+            // The builder caps the primary table width. Keep the bound explicit
+            // so the fast loop can index the primary table without a bounds check.
+            let litlen_tablemask = bitmask(self.litlen_tablebits) & bitmask(LITLEN_TABLEBITS);
             let doubles = self.litlen_doubles;
             let in_fastloop_end = input.len().saturating_sub(FASTLOOP_MAX_BYTES_READ);
             let out_fastloop_end = out_limit.saturating_sub(FASTLOOP_MAX_BYTES_WRITTEN);
@@ -3406,6 +3404,9 @@ mod oneshot_v4 {
         output: &mut [u8],
         stop: Option<&dyn enough::Stop>,
     ) -> Result<(usize, usize), DecompressionError> {
-        d.deflate_decompress_core_impl(input, output, stop)
+        match stop {
+            Some(stop) => d.deflate_decompress_core_impl(input, output, &stop),
+            None => d.deflate_decompress_core_impl(input, output, &enough::Unstoppable),
+        }
     }
 }
