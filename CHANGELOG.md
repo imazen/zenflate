@@ -6,7 +6,7 @@
 
 (none)
 
-## [0.5.0] - 2026-12-03
+## [0.5.0] - 2026-12-04
 
 ### Added
 
@@ -23,6 +23,11 @@
   entries during dynamic Huffman table construction.
 - Simplify the matchfinder's lookahead and skip checks at low compression
   efforts, including effort 7.
+- Reduce overhead in the PNG parser by resolving optional cancellation before
+  parsing, simplifying small-block literal counting, and reusing the final
+  input word when extending runs.
+- Skip unused Huffman symbols when building decode tables and make the
+  primary literal lookup bound explicit in both decoders.
 - Reduce the amount of generated code for custom cancellation tokens across
   compression, decompression and scanning. The public `Stop` signatures remain
   the same.
