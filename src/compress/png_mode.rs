@@ -38,7 +38,6 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use enough::Stop as _;
 
 use super::bitstream::OutputBitstream;
 use super::block::{
@@ -260,6 +259,18 @@ impl PngMatchfinder {
 
 /// Count literal frequencies for a finished block (4 interleaved histograms).
 fn count_literals(block: &[u8], sequences: &[Sequence], freqs: &mut DeflateFreqs) {
+    if block.len() <= 8 * 1024 {
+        let mut pos = 0;
+        for seq in sequences {
+            let end = pos + seq.litrunlen() as usize;
+            for &byte in &block[pos..end] {
+                freqs.litlen[byte as usize] += 1;
+            }
+            pos = end + seq.length() as usize;
+        }
+        return;
+    }
+
     let mut h = [[0u32; 256]; 4];
     let mut pos = 0usize;
     for seq in sequences {
@@ -293,6 +304,11 @@ fn run_length(data: &[u8], start: usize, cap: usize, b: u8) -> usize {
             return n + (x.trailing_zeros() / 8) as usize;
         }
         n += 8;
+    }
+    if n != 0 && start + n < cap {
+        // The first bytes in this overlapping word already matched.
+        let x = load_u64_le(data, cap - 8) ^ pat;
+        return cap - start - 8 + ((x.trailing_zeros() / 8) as usize);
     }
     while start + n < cap && data[start + n] == b {
         n += 1;
@@ -374,7 +390,7 @@ fn parse_block(
     cfg: &ParseCfg,
     seqs: &mut [Sequence],
     freqs: &mut DeflateFreqs,
-    stop: Option<&dyn enough::Stop>,
+    stop: &impl enough::Stop,
 ) -> Result<usize, CompressionError> {
     let max_len = DEFLATE_MAX_MATCH_LEN as usize;
     // The parse reads only before `end`: bounding the slice once lets the
@@ -435,8 +451,9 @@ fn parse_block(
             && let Some(mf) = mf.as_deref_mut()
         {
             let hi = m_end.min(full_input.len() - 8);
-            for p in ip + 1..hi {
-                mf.insert(load_u64_le(full_input, p) << cfg.mm_shift, p);
+            for (p, window) in (ip + 1..hi).zip(full_input[ip + 1..].windows(8)) {
+                let key = u64::from_le_bytes(window.try_into().unwrap()) << cfg.mm_shift;
+                mf.insert(key, p);
             }
         }
 
@@ -544,7 +561,7 @@ impl RunsGuard {
             &RUNS_ONLY_CFG,
             &mut r.seqs,
             &mut r.freqs,
-            stop,
+            &stop,
         )?;
         Ok(block_bits(&r.freqs, &mut r.codes, static_codes))
     }
@@ -608,7 +625,14 @@ impl Compressor {
         } else {
             None
         };
-        let result = self.compress_png_inner(mf.as_deref_mut(), os, input, params, stop);
+        // Resolve the optional token before parsing. The Unstoppable instance
+        // compiles without the polling branch or its progress counter.
+        let result = match stop {
+            Some(stop) => self.compress_png_inner(mf.as_deref_mut(), os, input, params, &stop),
+            None => {
+                self.compress_png_inner(mf.as_deref_mut(), os, input, params, &enough::Unstoppable)
+            }
+        };
         // Restore on every path: an early return (stop) must leave the
         // compressor reusable.
         if mf.is_some() {
@@ -623,7 +647,7 @@ impl Compressor {
         os: &mut OutputBitstream<'_>,
         input: &[u8],
         params: PngParams,
-        stop: Option<&dyn enough::Stop>,
+        stop: &impl enough::Stop,
     ) -> Result<(), CompressionError> {
         if let Some(mf) = mf.as_deref_mut() {
             mf.init(input.len() - self.chunk_start);
@@ -751,6 +775,23 @@ mod tests {
     use super::super::{CompressionLevel, Compressor};
     use alloc::vec;
     use alloc::vec::Vec;
+
+    #[test]
+    fn run_word_tail_stops_at_first_mismatch() {
+        let mut bytes = [42u8; 260];
+        for len in 0..=258 {
+            assert_eq!(super::run_length(&bytes, 1, 1 + len, 42), len);
+            for mismatch in 0..len {
+                bytes[1 + mismatch] = 43;
+                assert_eq!(
+                    super::run_length(&bytes, 1, 1 + len, 42),
+                    mismatch,
+                    "run length {len}, mismatch {mismatch}"
+                );
+                bytes[1 + mismatch] = 42;
+            }
+        }
+    }
 
     /// Deterministic xorshift bytes.
     fn noise(n: usize, seed: u64) -> Vec<u8> {
