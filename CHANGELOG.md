@@ -12,7 +12,8 @@
 
 - Whole-buffer `gzip_compress`, `zlib_compress`, `gzip_decompress`, and
   `zlib_decompress` helpers return an owned buffer. The decompression helpers
-  require an explicit maximum output size.
+  require an explicit maximum output size. The gzip helper decodes one
+  member per call.
 
 ### Changed
 
@@ -20,6 +21,8 @@
 - Reduce streaming inflate overhead on multi-block streams by refilling input
   staging only when a block header needs more bytes and building double-literal
   entries during dynamic Huffman table construction.
+- Simplify the matchfinder's lookahead and skip checks at low compression
+  efforts, including effort 7.
 - Reduce the amount of generated code for custom cancellation tokens across
   compression, decompression and scanning. The public `Stop` signatures remain
   the same.
@@ -39,6 +42,7 @@
   keep the hash-chain tables together. This avoids stack overflows when
   constructing compressors on threads with small stacks.
 - Restore builds with the optional `scan` feature after the cancellation refactor.
+- Make the decode-only rustdoc examples work with the features they document.
 
 ### Development
 
@@ -46,6 +50,8 @@
   archive in CI. Keep the i686 container compatible with current hosts.
 - Ship a smaller crate archive by excluding developer examples. Move advanced
   usage into a dedicated guide and document the `scan` feature in the README.
+- Update the benchmark harness to zenbench 0.1.12 and omit its CLI from the
+  development dependency graph.
 
 ## [0.4.1] - 2026-10-13
 

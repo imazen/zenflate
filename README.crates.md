@@ -22,8 +22,11 @@ assert_eq!(restored, data);
 ```
 
 The second argument to `gzip_decompress` caps the decoded length in bytes.
-`zlib_compress` and `zlib_decompress` have the same shape. The APIs below
-cover caller-owned buffers, raw DEFLATE, streaming, and cancellation.
+`zlib_compress` and `zlib_decompress` have the same shape. The gzip helper
+decodes one member. For concatenated gzip members, use
+`Decompressor::gzip_decompress` and advance the input by `input_consumed`
+after each member. The APIs below cover caller-owned buffers, raw DEFLATE,
+streaming, and cancellation.
 
 ## Usage
 
@@ -255,6 +258,14 @@ Zenflate is available under either the [MIT license](https://github.com/imazen/z
 
 Upstream code from [ebiggers/libdeflate](https://github.com/ebiggers/libdeflate) is licensed under MIT.
 The upstream copyright and permission notice is included in [LICENSE-LIBDEFLATE](https://github.com/imazen/zenflate/blob/main/LICENSE-LIBDEFLATE).
+
+### Production Supply Chain
+
+- [enough] provides cooperative cancellation and is the sole dependency when
+  SIMD is disabled.
+- [archmage] handles runtime SIMD dispatch behind the `simd` feature. Its
+  dependency tree includes Rust procedural-macro tooling at build time and
+  `safe_unaligned_simd` wrappers around unaligned SIMD intrinsics.
 
 ## Image tech I maintain
 
