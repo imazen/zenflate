@@ -243,6 +243,8 @@ pub struct StreamDecompressor<S> {
     input_buf: Vec<u8>,
     input_len: usize,
     input_pos: usize,
+    // Total compressed bytes pulled from `source` so far.
+    source_pulled: u64,
 
     // Bitstream state
     bitbuf: u64,
@@ -315,6 +317,60 @@ impl<S> StreamDecompressor<S> {
     /// Borrow the underlying input source.
     pub fn source_ref(&self) -> &S {
         &self.source
+    }
+
+    /// Total compressed input bytes consumed from the source up to the current
+    /// decoder position (excluding any unread bytes buffered internally or
+    /// trailing bytes after the end of the stream).
+    #[must_use]
+    pub fn input_consumed(&self) -> u64 {
+        let unread_bitbuf = ((self.bitsleft / 8) as usize).saturating_sub(self.overread_count);
+        let unread_stage = self.input_len.saturating_sub(self.input_pos);
+        self.source_pulled
+            .saturating_sub((unread_bitbuf + unread_stage) as u64)
+    }
+
+    /// Total decompressed output bytes produced so far (including unread bytes
+    /// currently buffered in [`peek`](Self::peek)).
+    #[must_use]
+    pub fn output_written(&self) -> u64 {
+        self.total_decompressed
+    }
+
+    /// Override the buffered output capacity before decoding begins.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `capacity` is 0.
+    #[must_use]
+    pub(crate) fn with_capacity(mut self, capacity: usize) -> Self {
+        assert!(capacity > 0, "capacity must be at least 1");
+        self.capacity = capacity;
+        if !self.buffer.is_empty() {
+            self.buffer.resize(self.write_pos + capacity, 0);
+        }
+        self
+    }
+
+    /// Seed up to 32 KiB of uncompressed LZ77 lookback dictionary before
+    /// decoding begins. Dictionary bytes are never emitted to [`peek`](Self::peek)
+    /// and are excluded from [`output_written`](Self::output_written) and
+    /// running checksums.
+    #[must_use]
+    pub(crate) fn with_dictionary(mut self, dict: &[u8]) -> Self {
+        let tail = &dict[dict.len().saturating_sub(LOOKBACK_SIZE)..];
+        if !tail.is_empty() {
+            let needed = tail.len() + self.capacity;
+            if self.buffer.len() < needed {
+                self.buffer.resize(needed, 0);
+            }
+            self.buffer[..tail.len()].copy_from_slice(tail);
+            self.write_pos = tail.len();
+            self.read_pos = tail.len();
+            self.checksum_watermark = tail.len();
+            self.lookback_valid = tail.len();
+        }
+        self
     }
 
     /// What to do with the zlib/gzip checksum (see [`ChecksumPolicy`]).
@@ -418,7 +474,6 @@ impl<S: InputSource> StreamDecompressor<S> {
     #[inline(always)]
     fn new(source: S, capacity: usize, wrapper: WrapperFormat) -> Self {
         assert!(capacity > 0, "capacity must be at least 1");
-        let buf_size = capacity;
         let initial_state = if wrapper == WrapperFormat::Raw {
             StreamState::BlockHeader
         } else {
@@ -431,7 +486,7 @@ impl<S: InputSource> StreamDecompressor<S> {
         Self {
             source,
             inner: Decompressor::new(),
-            buffer: vec![0u8; buf_size],
+            buffer: Vec::new(),
             capacity,
             write_pos: 0,
             read_pos: 0,
@@ -439,6 +494,7 @@ impl<S: InputSource> StreamDecompressor<S> {
             input_buf: vec![0u8; INPUT_BUF_INITIAL],
             input_len: 0,
             input_pos: 0,
+            source_pulled: 0,
             bitbuf: 0,
             bitsleft: 0,
             overread_count: 0,
@@ -588,6 +644,7 @@ impl<S: InputSource> StreamDecompressor<S> {
         self.lookback_valid = 0;
         self.input_len = 0;
         self.input_pos = 0;
+        self.source_pulled = 0;
         self.bitbuf = 0;
         self.bitsleft = 0;
         self.overread_count = 0;
@@ -640,6 +697,7 @@ impl<S: InputSource> StreamDecompressor<S> {
                     .copy_from_slice(&src[..can_copy]);
                 self.input_len += can_copy;
                 self.source.consume(can_copy);
+                self.source_pulled += can_copy as u64;
             }
             if self.input_buf.len() >= INPUT_BUF_SIZE {
                 return Ok(());
@@ -778,7 +836,9 @@ impl<S: InputSource> StreamDecompressor<S> {
             return Ok(self.peek());
         }
 
-        if self.output_space() == 0 {
+        if self.buffer.is_empty() {
+            self.buffer.resize(self.write_pos + self.capacity, 0);
+        } else if self.output_space() == 0 {
             self.compact_output();
         }
 
@@ -1855,10 +1915,15 @@ impl<S: InputSource> StreamDecompressor<S> {
             pos += 1;
         }
 
-        // Done with bitbuf — clear it
-        self.bitbuf = 0;
-        self.bitsleft = 0;
-        self.overread_count = 0;
+        // If all real bytes in bitbuf were consumed by the footer, clear any
+        // overread zero-padding. Otherwise keep the trailing post-footer bytes
+        // accounted for so `input_consumed()` stays byte-exact on concatenated
+        // streams.
+        if from_bitbuf < footer_size {
+            self.bitbuf = 0;
+            self.bitsleft = 0;
+            self.overread_count = 0;
+        }
 
         // Source 2 & 3: staging buffer then source
         while pos < footer_size {

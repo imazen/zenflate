@@ -6,7 +6,7 @@
 //! strip ends byte-aligned on a block boundary with no final block, and a
 //! back-reference before the strip's start is a decode error.
 
-use super::{StripCompressor, StripDecoder};
+use super::{StripCompressor, StripDecoder, StripHistory, StripKind};
 use crate::{
     CompressionLevel, Compressor, Decompressor, StreamDecompressor, Unstoppable, adler32,
     adler32_combine,
@@ -46,7 +46,14 @@ fn compress_strips(data: &[u8], parts: usize, level: CompressionLevel) -> Vec<Ve
         .enumerate()
         .map(|(k, c)| {
             let mut out = vec![0u8; StripCompressor::bound(c.len())];
-            let len = comp.compress(c, k + 1 == n, &mut out, Unstoppable).unwrap();
+            let len = comp
+                .compress(
+                    c,
+                    &mut out,
+                    StripKind::from_is_last(k + 1 == n),
+                    Unstoppable,
+                )
+                .unwrap();
             out.truncate(len);
             out
         })
@@ -163,7 +170,12 @@ fn strip_output_does_not_depend_on_reuse() {
         for (k, c) in data.chunks(per).enumerate() {
             let mut out = vec![0u8; StripCompressor::bound(c.len())];
             let len = StripCompressor::new(level)
-                .compress(c, k + 1 == n, &mut out, Unstoppable)
+                .compress(
+                    c,
+                    &mut out,
+                    StripKind::from_is_last(k + 1 == n),
+                    Unstoppable,
+                )
                 .unwrap();
             assert_eq!(&out[..len], &reused[k][..], "{name} strip {k}");
         }
@@ -187,7 +199,9 @@ fn empty_and_tiny_strips() {
             let seg = &data[start..start + l];
             let mut out = vec![0u8; StripCompressor::bound(l)];
             let last = k + 1 == lens.len();
-            let n = c.compress(seg, last, &mut out, Unstoppable).unwrap();
+            let n = c
+                .compress(seg, &mut out, StripKind::from_is_last(last), Unstoppable)
+                .unwrap();
             let alone =
                 decode_strip(&out[..n], last, l).unwrap_or_else(|e| panic!("{lens:?} {k}: {e}"));
             assert_eq!(alone, seg, "{lens:?} strip {k} alone");
@@ -243,7 +257,12 @@ fn decode_with_strip_decoder(
     strip: &[u8],
     first: bool,
 ) -> Result<(Vec<u8>, bool, u32, Option<u32>), String> {
-    let mut d = StripDecoder::new(strip, first, 64 * 1024);
+    let mut d = if first {
+        StripDecoder::first_strip(strip)
+    } else {
+        StripDecoder::continuation_strip(strip)
+    }
+    .with_capacity(64 * 1024);
     let mut out = Vec::new();
     while !d.is_done() {
         let got = d.fill().map_err(|e| format!("{e:?}"))?;
@@ -251,6 +270,8 @@ fn decode_with_strip_decoder(
         out.extend_from_slice(got);
         d.advance(n);
     }
+    assert_eq!(d.output_written(), out.len() as u64);
+    assert_eq!(d.input_consumed(), strip.len() as u64);
     Ok((out, d.ended_at_strip_boundary(), d.adler32(), d.trailer()))
 }
 
@@ -466,10 +487,10 @@ fn strips_with_history() {
                 let mut out = vec![0u8; StripCompressor::bound(e - s)];
                 let len = comp
                     .compress_with_history(
-                        &data[from..e],
-                        s - from,
-                        k + 1 == n,
+                        StripHistory(&data[from..s]),
+                        &data[s..e],
                         &mut out,
+                        StripKind::from_is_last(k + 1 == n),
                         Unstoppable,
                     )
                     .unwrap();
@@ -527,8 +548,14 @@ fn strips_with_history() {
             let s = k * per;
             let e = (s + per).min(rep.len());
             let mut out = vec![0u8; StripCompressor::bound(e - s)];
-            comp.compress_with_history(&rep[..e], s, k == 4, &mut out, Unstoppable)
-                .unwrap()
+            comp.compress_with_history(
+                StripHistory(&rep[..s]),
+                &rep[s..e],
+                &mut out,
+                StripKind::from_is_last(k == 4),
+                Unstoppable,
+            )
+            .unwrap()
         })
         .sum();
     assert!(
@@ -555,21 +582,29 @@ fn history_boundaries_and_short_output_recovery() {
         for history in [0usize, 1, 7, 32767, 32768, 32769] {
             for tail in [0usize, 1, 7, 258] {
                 let input = &data[..history + tail];
+                let hist = StripHistory(&input[..history]);
+                let strip = &input[history..];
                 let mut reused = StripCompressor::new(level);
                 assert!(
                     reused
-                        .compress_with_history(input, history, true, &mut [], Unstoppable)
+                        .compress_with_history(hist, strip, &mut [], StripKind::Final, Unstoppable)
                         .is_err()
                 );
                 let mut output = vec![0; StripCompressor::bound(tail)];
                 let n = reused
-                    .compress_with_history(input, history, true, &mut output, Unstoppable)
+                    .compress_with_history(hist, strip, &mut output, StripKind::Final, Unstoppable)
                     .unwrap();
                 output.truncate(n);
                 let mut fresh = StripCompressor::new(level);
                 let mut expected = vec![0; StripCompressor::bound(tail)];
                 let n = fresh
-                    .compress_with_history(input, history, true, &mut expected, Unstoppable)
+                    .compress_with_history(
+                        hist,
+                        strip,
+                        &mut expected,
+                        StripKind::Final,
+                        Unstoppable,
+                    )
                     .unwrap();
                 assert_eq!(
                     output,
@@ -578,7 +613,12 @@ fn history_boundaries_and_short_output_recovery() {
                 );
                 let mut prefix = vec![0; StripCompressor::bound(history)];
                 let n = fresh
-                    .compress(&input[..history], false, &mut prefix, Unstoppable)
+                    .compress(
+                        &input[..history],
+                        &mut prefix,
+                        StripKind::NonFinal,
+                        Unstoppable,
+                    )
                     .unwrap();
                 let mut zlib = fresh.zlib_header().to_vec();
                 zlib.extend_from_slice(&prefix[..n]);
@@ -608,19 +648,147 @@ fn history_reuse_after_cancellation() {
         let mut reused = StripCompressor::new(level);
         let mut actual = vec![0; StripCompressor::bound(data.len() - 32768)];
         assert!(matches!(
-            reused.compress_with_history(&data, 32768, true, &mut actual, Cancel),
+            reused.compress_with_history(
+                StripHistory(&data[..32768]),
+                &data[32768..],
+                &mut actual,
+                StripKind::Final,
+                Cancel,
+            ),
             Err(crate::CompressionError::Stopped(
                 enough::StopReason::Cancelled
             ))
         ));
         let n = reused
-            .compress_with_history(&data, 32768, true, &mut actual, Unstoppable)
+            .compress_with_history(
+                StripHistory(&data[..32768]),
+                &data[32768..],
+                &mut actual,
+                StripKind::Final,
+                Unstoppable,
+            )
             .unwrap();
         actual.truncate(n);
         let mut expected = vec![0; StripCompressor::bound(data.len() - 32768)];
         let n = StripCompressor::new(level)
-            .compress_with_history(&data, 32768, true, &mut expected, Unstoppable)
+            .compress_with_history(
+                StripHistory(&data[..32768]),
+                &data[32768..],
+                &mut expected,
+                StripKind::Final,
+                Unstoppable,
+            )
             .unwrap();
         assert_eq!(actual, expected[..n], "png({e}) after cancellation");
+    }
+}
+
+/// Primed continuation strip decoded independently via `StripDecoder::with_history`:
+/// bit-for-bit match, Adler-32 excludes history, and `output_written`/`input_consumed`
+/// reflect only the decoded strip.
+#[test]
+fn strip_decoder_with_history_decodes_primed_strip_independently() {
+    // Repeat a 16 KiB block across two strips so the second strip actively emits
+    // cross-strip back-references into the first strip's history.
+    let block = test_data(16 * 1024);
+    let s0: Vec<u8> = block.iter().cycle().take(40 * 1024).copied().collect();
+    let s1: Vec<u8> = block
+        .iter()
+        .cycle()
+        .skip(1024)
+        .take(48 * 1024)
+        .copied()
+        .collect();
+    let mut full = Vec::with_capacity(s0.len() + s1.len());
+    full.extend_from_slice(&s0);
+    full.extend_from_slice(&s1);
+
+    for level in [
+        CompressionLevel::png(4),
+        CompressionLevel::png(12),
+        CompressionLevel::png(30),
+        CompressionLevel::new(31),
+    ] {
+        let mut comp = StripCompressor::new(level);
+        let mut z0 = vec![0u8; StripCompressor::bound(s0.len())];
+        let n0 = comp
+            .compress(&s0, &mut z0, StripKind::NonFinal, Unstoppable)
+            .unwrap();
+        z0.truncate(n0);
+
+        let mut z1 = vec![0u8; StripCompressor::bound(s1.len())];
+        let n1 = comp
+            .compress_with_history(
+                StripHistory(&s0),
+                &s1,
+                &mut z1,
+                StripKind::Final,
+                Unstoppable,
+            )
+            .unwrap();
+        z1.truncate(n1);
+
+        let full_adler = adler32(1, &full);
+        let mut z1_with_trailer = z1.clone();
+        z1_with_trailer.extend_from_slice(&full_adler.to_be_bytes());
+
+        // Decoding primed z1 without history must fail for efforts <= 30
+        // because z1 actively references s0 (FullOptimal efforts > 30 ignore
+        // history and emit an independent strip).
+        if level.effort() <= 30 {
+            let mut no_hist = StripDecoder::continuation_strip(&z1_with_trailer[..]);
+            let mut failed = false;
+            while !no_hist.is_done() {
+                match no_hist.fill() {
+                    Ok(b) => {
+                        let n = b.len();
+                        no_hist.advance(n);
+                    }
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                failed,
+                "{level:?}: primed strip unexpectedly decoded without history"
+            );
+        }
+
+        // Decoding with StripHistory(&s0) (test both builder orders: with_history then
+        // with_capacity, and with_capacity then with_history) must succeed bit-for-bit.
+        for reverse_order in [false, true] {
+            let mut dec = if reverse_order {
+                StripDecoder::continuation_strip(&z1_with_trailer[..])
+                    .with_capacity(8 * 1024)
+                    .with_history(StripHistory(&s0))
+            } else {
+                StripDecoder::continuation_strip(&z1_with_trailer[..])
+                    .with_history(StripHistory(&s0))
+                    .with_capacity(8 * 1024)
+            };
+            let mut decoded = Vec::new();
+            while !dec.is_done() {
+                let b = dec.fill().unwrap_or_else(|e| panic!("{level:?}: {e:?}"));
+                let n = b.len();
+                decoded.extend_from_slice(b);
+                dec.advance(n);
+            }
+            assert_eq!(decoded, s1, "{level:?} reverse={reverse_order}");
+            assert!(!dec.ended_at_strip_boundary());
+            assert_eq!(
+                dec.adler32(),
+                adler32(1, &s1),
+                "adler32 must exclude history"
+            );
+            assert_eq!(dec.trailer(), Some(full_adler));
+            assert_eq!(
+                adler32_combine(adler32(1, &s0), dec.adler32(), s1.len()),
+                full_adler
+            );
+            assert_eq!(dec.output_written(), s1.len() as u64);
+            assert_eq!(dec.input_consumed(), z1_with_trailer.len() as u64);
+        }
     }
 }

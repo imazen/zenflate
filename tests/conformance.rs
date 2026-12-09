@@ -18,7 +18,7 @@
 //! (full)") adds inputs up to 1 MiB and runs in release.
 #![cfg(feature = "compress")]
 
-use zenflate::png::{StripCompressor, StripDecoder};
+use zenflate::png::{StripCompressor, StripDecoder, StripKind};
 use zenflate::{CompressionLevel, Compressor, Decompressor, Unstoppable};
 
 fn full() -> bool {
@@ -396,8 +396,8 @@ fn check_segmented(name: &str, level: CompressionLevel, data: &[u8]) {
             let len = c
                 .compress(
                     &data[start..end],
-                    k + 1 == seg_ends.len(),
                     &mut out,
+                    StripKind::from_is_last(k + 1 == seg_ends.len()),
                     Unstoppable,
                 )
                 .unwrap_or_else(|e| panic!("{name} segment {k} into its bound: {e:?}"));
@@ -442,7 +442,12 @@ fn check_segmented(name: &str, level: CompressionLevel, data: &[u8]) {
         let mut adler = 1;
         let mut trailer = None;
         for (k, (&cend, &dend)) in cends.iter().zip(&seg_ends).enumerate() {
-            let mut d = StripDecoder::new(&z[prev..cend], k == 0, 1 << 16);
+            let mut d = if k == 0 {
+                StripDecoder::first_strip(&z[prev..cend])
+            } else {
+                StripDecoder::continuation_strip(&z[prev..cend])
+            }
+            .with_capacity(1 << 16);
             let mut got = Vec::new();
             while !d.is_done() {
                 let o = d

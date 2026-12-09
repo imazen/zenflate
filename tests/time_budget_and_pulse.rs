@@ -9,7 +9,7 @@ use how_far::prelude::*;
 use how_far::{
     Child, Execution, NoPulse, Outcome, PhaseSpec, PlanError, SharedPulse, Stages, StopOnly, Total,
 };
-use zenflate::png::StripCompressor;
+use zenflate::png::{StripCompressor, StripDecoder, StripKind};
 use zenflate::{
     AsStopReason, CompressionError, CompressionLevel, Compressor, DecompressionError, Decompressor,
     Stop, StopReason, StreamDecompressor, TimeBudget, Unstoppable, adler32, adler32_combine,
@@ -289,7 +289,12 @@ fn deterministic_time_budget_parallel_gzip_and_strip_compressor() {
         for (i, strip) in chunks.iter().enumerate() {
             let mut buf = vec![0u8; StripCompressor::bound(strip.len())];
             let n = sc
-                .compress(strip, i + 1 == chunks.len(), &mut buf, Unstoppable)
+                .compress(
+                    strip,
+                    &mut buf,
+                    StripKind::from_is_last(i + 1 == chunks.len()),
+                    Unstoppable,
+                )
                 .unwrap();
             assert!(sc.time_budget_expired());
             z.extend_from_slice(&buf[..n]);
@@ -820,7 +825,12 @@ fn how_far_decode_pulse_oneshot_streaming_strips_and_scan() {
             }
             let mut buf = vec![0u8; StripCompressor::bound(part.len())];
             let n = sc
-                .compress(part, i + 1 == parts.len(), &mut buf, Unstoppable)
+                .compress(
+                    part,
+                    &mut buf,
+                    StripKind::from_is_last(i + 1 == parts.len()),
+                    Unstoppable,
+                )
                 .unwrap();
             strip_stream.extend_from_slice(&buf[..n]);
             adler = adler32_combine(adler, adler32(1, part), part.len());
@@ -832,7 +842,12 @@ fn how_far_decode_pulse_oneshot_streaming_strips_and_scan() {
         for k in 0..parts.len() {
             let begin = starts[k];
             let end = starts.get(k + 1).copied().unwrap_or(strip_stream.len());
-            let mut sd = zenflate::png::StripDecoder::new(&strip_stream[begin..end], k == 0, 8192);
+            let mut sd = if k == 0 {
+                StripDecoder::first_strip(&strip_stream[begin..end])
+            } else {
+                StripDecoder::continuation_strip(&strip_stream[begin..end])
+            }
+            .with_capacity(8192);
             while !sd.is_done() {
                 let got = sd.fill_with_pulse(&pulse).unwrap();
                 let n = got.len();
@@ -846,7 +861,7 @@ fn how_far_decode_pulse_oneshot_streaming_strips_and_scan() {
 
         let cancel_pulse = TestPulse::new(Some(0));
         let mut sd_cancel =
-            zenflate::png::StripDecoder::new(&strip_stream[..starts[1]], true, 8192);
+            StripDecoder::first_strip(&strip_stream[..starts[1]]).with_capacity(8192);
         let err = sd_cancel.fill_with_pulse(&cancel_pulse).unwrap_err();
         assert_eq!(err.as_stop_reason(), Some(StopReason::Cancelled));
     }
@@ -930,4 +945,164 @@ fn granular_effort_progression_three_decoder_parity_and_png_identity() {
             "flat payload effort {effort} ({n_fo} B) regressed behind png(2) ({n_runs} B)"
         );
     }
+}
+
+#[test]
+fn error_display_source_time_budget_debug_and_long_hc_windows() {
+    use core::error::Error;
+    use zenflate::AsStopReason;
+    use zenflate::{DecompressionError, StreamError};
+
+    // Exercise Display / Error::source / AsStopReason across all variants.
+    for err in [
+        CompressionError::InsufficientSpace,
+        CompressionError::Stopped(StopReason::Cancelled),
+    ] {
+        assert!(!err.to_string().is_empty());
+    }
+    for err in [
+        DecompressionError::BadData,
+        DecompressionError::InvalidHeader,
+        DecompressionError::ChecksumMismatch,
+        DecompressionError::InsufficientSpace,
+        DecompressionError::OutputLimitExceeded,
+        DecompressionError::StallLimitExceeded,
+        DecompressionError::Stopped(StopReason::TimedOut),
+    ] {
+        assert!(!err.to_string().is_empty());
+    }
+    let io_err = std::io::Error::other("synthetic io error");
+    let stream_src: StreamError<std::io::Error> = StreamError::Source(io_err);
+    assert!(stream_src.to_string().contains("synthetic io error"));
+    assert!(stream_src.source().is_some());
+    assert_eq!(stream_src.as_stop_reason(), None);
+
+    let stream_dec: StreamError<std::io::Error> =
+        StreamError::Decompress(DecompressionError::BadData);
+    assert!(!stream_dec.to_string().is_empty());
+    assert!(stream_dec.source().is_some());
+    assert_eq!(stream_dec.as_stop_reason(), None);
+
+    // Exercise TimeBudget Debug (native & custom), StripCompressor budget setters,
+    // and StripDecoder peek / into_inner.
+    let native_tb = TimeBudget::new(Duration::from_millis(25));
+    assert!(format!("{native_tb:?}").contains("native"));
+    let custom_tb = TimeBudget::with_clock(Duration::from_millis(25), || Duration::ZERO);
+    assert!(format!("{custom_tb:?}").contains("custom"));
+
+    let mut sc = StripCompressor::new(CompressionLevel::png(12));
+    assert!(sc.time_budget().is_none());
+    sc.set_time_budget(Some(native_tb));
+    assert!(sc.time_budget().is_some());
+    sc.set_time_budget(None);
+    assert!(sc.time_budget().is_none());
+
+    let strip_in = mixed_payload(8 * 1024, 0x3344_5566);
+    let mut strip_out = vec![0u8; StripCompressor::bound(strip_in.len())];
+    let header = sc.zlib_header();
+    let sn = sc
+        .compress(&strip_in, &mut strip_out, StripKind::Final, Unstoppable)
+        .unwrap();
+    let mut full_zlib = header.to_vec();
+    full_zlib.extend_from_slice(&strip_out[..sn]);
+    full_zlib.extend_from_slice(&zenflate::adler32(1, &strip_in).to_be_bytes());
+    let mut sd = StripDecoder::first_strip(&full_zlib[..]).with_capacity(32 * 1024);
+    let _ = sd.fill().unwrap();
+    assert!(!sd.peek().is_empty());
+    let _src = sd.into_inner();
+
+    // Exercise >32 KiB multi-window packed hash-chain matchfinder paths across
+    // libdeflate, generic lazy, and PNG modes.
+    let long_data = mixed_payload(96 * 1024, 0x7788_99AA);
+    for level in [
+        CompressionLevel::libdeflate(5),
+        CompressionLevel::libdeflate(7),
+        CompressionLevel::new(11),
+        CompressionLevel::new(15),
+        CompressionLevel::png(12),
+    ] {
+        let mut c = Compressor::new(level);
+        let mut out = vec![0u8; Compressor::zlib_compress_bound(long_data.len())];
+        let n = c
+            .zlib_compress_with_pulse(&long_data, &mut out, &zenflate::NoPulse)
+            .unwrap();
+        verify_three_decoders_zlib(&out[..n], &long_data, &format!("long_hc({level:?})"));
+    }
+}
+
+#[test]
+fn stream_decompressor_accounting_concatenated_streams_and_060_api_symmetry() {
+    // 1. Exact input_consumed / output_written on concatenated zlib streams, even
+    //    when the second stream immediately follows the first in one slice.
+    let raw0 = mixed_payload(20 * 1024, 0xAAAA_1111);
+    let raw1 = mixed_payload(12 * 1024, 0xBBBB_2222);
+
+    let mut comp = Compressor::new(CompressionLevel::from_effort(6));
+    assert_eq!(CompressionLevel::from_effort(6), CompressionLevel::new(6));
+
+    let mut z0 = vec![0u8; Compressor::zlib_compress_bound(raw0.len())];
+    let n0 = comp.zlib_compress(&raw0, &mut z0, Unstoppable).unwrap();
+    z0.truncate(n0);
+
+    let mut z1 = vec![0u8; Compressor::zlib_compress_bound(raw1.len())];
+    let n1 = comp.zlib_compress(&raw1, &mut z1, Unstoppable).unwrap();
+    z1.truncate(n1);
+
+    let mut concat = Vec::with_capacity(z0.len() + z1.len());
+    concat.extend_from_slice(&z0);
+    concat.extend_from_slice(&z1);
+
+    // Decode first stream from the concatenated buffer.
+    let mut dec0 = StreamDecompressor::zlib(&concat[..], 4096);
+    let mut out0 = Vec::new();
+    while !dec0.is_done() {
+        let chunk = dec0.fill().unwrap();
+        let n = chunk.len();
+        out0.extend_from_slice(chunk);
+        dec0.advance(n);
+    }
+    assert_eq!(out0, raw0);
+    assert_eq!(dec0.output_written(), raw0.len() as u64);
+    assert_eq!(dec0.input_consumed(), z0.len() as u64);
+
+    // Decode second stream starting at exact input_consumed() offset.
+    let offset = dec0.input_consumed() as usize;
+    let mut dec1 = StreamDecompressor::zlib(&concat[offset..], 4096);
+    let mut out1 = Vec::new();
+    while !dec1.is_done() {
+        let chunk = dec1.fill().unwrap();
+        let n = chunk.len();
+        out1.extend_from_slice(chunk);
+        dec1.advance(n);
+    }
+    assert_eq!(out1, raw1);
+    assert_eq!(dec1.output_written(), raw1.len() as u64);
+    assert_eq!(dec1.input_consumed(), z1.len() as u64);
+
+    // 2. Adler32Hasher and Crc32Hasher twin API symmetry + INITIAL constants.
+    assert_eq!(zenflate::Adler32Hasher::INITIAL, 1);
+    assert_eq!(zenflate::Crc32Hasher::INITIAL, 0);
+
+    let mut ah = zenflate::Adler32Hasher::new();
+    ah.update(&raw0);
+    let mut ah2 = zenflate::Adler32Hasher::new_with_initial(ah.finalize());
+    ah2.update(&raw1);
+    let mut combined_raw = Vec::with_capacity(raw0.len() + raw1.len());
+    combined_raw.extend_from_slice(&raw0);
+    combined_raw.extend_from_slice(&raw1);
+    assert_eq!(ah2.finalize(), zenflate::Adler32Hasher::hash(&combined_raw));
+    assert_eq!(
+        zenflate::Adler32Hasher::hash(&combined_raw),
+        zenflate::adler32(zenflate::Adler32Hasher::INITIAL, &combined_raw)
+    );
+
+    let mut ch = zenflate::Crc32Hasher::new();
+    ch.update(&raw0);
+    let mut ch2 = zenflate::Crc32Hasher::new_with_initial(ch.finalize());
+    ch2.update(&raw1);
+    assert_eq!(ch2.finalize(), zenflate::Crc32Hasher::hash(&combined_raw));
+    assert_eq!(
+        zenflate::Crc32Hasher::hash(&combined_raw),
+        zenflate::crc32(zenflate::Crc32Hasher::INITIAL, &combined_raw)
+    );
 }

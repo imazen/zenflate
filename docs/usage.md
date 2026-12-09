@@ -106,27 +106,29 @@ begins, so an `iDOT`-aware decoder can inflate strips in parallel and verify
 the result against the stream's Adler-32.
 
 ```rust
-use zenflate::png::StripCompressor;
-use zenflate::{CompressionLevel, Unstoppable, adler32, adler32_combine};
+use zenflate::png::{StripCompressor, StripKind};
+use zenflate::{Adler32Hasher, CompressionLevel, Unstoppable, adler32_combine};
 
 let mut c = StripCompressor::new(CompressionLevel::png(4));
 let mut z = c.zlib_header().to_vec();
-let mut adler = 1;
+let mut adler = Adler32Hasher::INITIAL;
 for (k, strip) in strips.iter().enumerate() {
     let mut out = vec![0u8; StripCompressor::bound(strip.len())];
-    let n = c.compress(strip, k + 1 == strips.len(), &mut out, Unstoppable)?;
+    let kind = StripKind::from_is_last(k + 1 == strips.len());
+    let n = c.compress(strip, &mut out, kind, Unstoppable)?;
     z.extend_from_slice(&out[..n]);
-    adler = adler32_combine(adler, adler32(1, strip), strip.len());
+    adler = adler32_combine(adler, Adler32Hasher::hash(strip), strip.len());
 }
 z.extend_from_slice(&adler.to_be_bytes());
 ```
 
-For ordinary sequential decoding, `compress_with_history(input, strip_start,
-is_last, output, stop)` lets a strip reference the preceding 32 KiB. Supply the
-history and strip in one slice; only `input[strip_start..]` is emitted. Those
-strips can be compressed independently but must be decoded in order with the
-preceding output available. Do not use them for independent iDOT decoding.
-Efforts above 30 currently ignore history and compress the strip alone.
+For primed strips that reference up to 32 KiB of preceding uncompressed bytes,
+use `compress_with_history(StripHistory(prev), strip, output, kind, stop)`.
+Only `strip` is emitted. Primed strips can be compressed independently and
+decoded either sequentially as one zlib stream or independently via
+`StripDecoder::continuation_strip(bytes).with_history(StripHistory(prev))`
+(do not use primed strips for plain `iDOT` decoders that lack prior-strip
+history). Efforts above 30 currently ignore history and compress the strip alone.
 
 ### Parallel gzip compression
 
@@ -226,3 +228,47 @@ with zero overhead when passing `&NoPulse`, use:
   step and advances by newly produced output bytes).
 - Count-only scan (`scan` + `alloc` features): `deflate_scan_with_pulse` and
   `zlib_scan_with_pulse`.
+
+#### Progressive best-checkpoint callbacks
+
+Iterative levels (`NearOptimal` `new(23..=30)` / `png(19..=30)` and
+`FullOptimal` `new(31..=200)` / `png(31..=200)`) expose a zero-overhead-when-unused
+progressive callback API:
+
+- `Compressor`: `deflate_compress_with_checkpoint`,
+  `zlib_compress_with_checkpoint`, `gzip_compress_with_checkpoint`.
+- `png::StripCompressor`: `compress_with_checkpoint`,
+  `compress_with_history_and_checkpoint`.
+
+Fast single-pass levels invoke the callback once upon completion; iterative
+levels invoke it after every DP pass (plus pass `0` for the initial
+block-split seed parse in `FullOptimal`). Non-callback methods pass `None`
+internally and incur zero checkpoint overhead.
+
+Inside the callback, `Checkpoint<'_>` borrows the compressor's existing best
+parse in-place:
+
+- **O(1) inspection (zero serialization):** `deflate_bytes()`, `zlib_bytes()`,
+  `gzip_bytes()`, `exact_bits()`, `improved()`, `stagnant_passes()`, `pass()`,
+  `blocks_done()`, and `blocks_total()`.
+- **On-demand serialization:** `write_deflate_to`, `write_zlib_to`,
+  `write_zlib_with_adler32` (reusing a caller-precomputed Adler-32), and
+  `write_gzip_to`. For non-final `StripCompressor` strips (`StripKind::NonFinal`),
+  `write_deflate_to` preserves the strip sync-flush marker (`00 00 ff ff`),
+  while `write_zlib_to` / `write_zlib_with_adler32` / `write_gzip_to` append an
+  empty final stored block (`+5` bytes) to always produce a standalone valid
+  container stream.
+- **Control actions (`CheckpointAction`):**
+  - `Continue` — keep refining.
+  - `Finish` — stop refining immediately and emit the exact same bytes that
+    `write_*_to` would write on this checkpoint, with no trailing callbacks.
+  - `Cancel` — abort immediately with `CompressionError::Stopped(StopReason::Cancelled)`
+    while leaving the compressor reusable.
+
+Because the callback is a per-call borrowed `FnMut(&Checkpoint<'_>) -> CheckpointAction`
+(no `'static` requirement), parallel PNG row-filter co-optimization can run
+candidates inside `std::thread::scope`, check `ckpt.zlib_bytes()` against a
+shared `&AtomicUsize` incumbent without serializing dominated candidates,
+materialize only strict wins with `write_zlib_with_adler32`, and prune
+stagnating dominated candidates early using `stagnant_passes()` +
+`CheckpointAction::Cancel`.

@@ -1,6 +1,6 @@
 [package]
 name = "zenflate"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Pure Rust DEFLATE/zlib/gzip compression and decompression"
@@ -83,7 +83,11 @@ zenbench = { version = "0.1.12", default-features = false, features = ["alloc-pr
 # measurement of the SIMD path. Feature unification keeps this to test/bench
 # builds, so consumers are unaffected.
 archmage = { version = "0.9.33", features = ["testable_dispatch"] }
-libdeflater = "1.27.0"
+# Pin the C comparison oracle and its -sys crate together at 1.26.1:
+# libdeflate-sys 1.27.0 requires C11 atomics on MSVC (breaking Windows CI)
+# and BMI2 inlining flags rejected by the cross i686 GCC 5 toolchain.
+libdeflater = "=1.26.1"
+libdeflate-sys = "=1.26.1"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 zlib-rs = "0.6.9"
 libflate = "2.3.2"

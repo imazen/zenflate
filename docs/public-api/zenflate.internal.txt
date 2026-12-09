@@ -9,17 +9,19 @@
 
 ## summary
 #
-#   inherent methods                            7
-#   trait roster entries (type × trait)         7
+#   inherent methods                           10
+#   trait roster entries (type × trait)        10
 #
 # per-module pub lines:
-#   (root)                            2
+#   (root)                            3
 #   compress                          1
 #   decompress                        2
 #   error                             2
+#   png                               2
 
-## items (7 lines)
+## items (10 lines)
 
+pub fn CheckpointAction::assert_fields_are_eq(&self)
 pub fn ScanError::assert_fields_are_eq(&self)
 pub fn ScanOutcome::assert_fields_are_eq(&self)
 pub fn compress::CompressionLevel::assert_fields_are_eq(&self)
@@ -27,9 +29,12 @@ pub fn decompress::ChecksumPolicy::assert_fields_are_eq(&self)
 pub fn decompress::DecompressOutcome::assert_fields_are_eq(&self)
 pub fn error::CompressionError::assert_fields_are_eq(&self)
 pub fn error::DecompressionError::assert_fields_are_eq(&self)
+pub fn png::StripHistory<'a>::assert_fields_are_eq(&self)
+pub fn png::StripKind::assert_fields_are_eq(&self)
 
-## trait impls (7 types)
+## trait impls (10 types)
 
+CheckpointAction: TrivialClone
 ScanError: TrivialClone
 ScanOutcome: TrivialClone
 compress::CompressionLevel: TrivialClone
@@ -37,3 +42,5 @@ decompress::ChecksumPolicy: TrivialClone
 decompress::DecompressOutcome: TrivialClone
 error::CompressionError: TrivialClone
 error::DecompressionError: TrivialClone
+png::StripHistory<'a>: TrivialClone
+png::StripKind: TrivialClone

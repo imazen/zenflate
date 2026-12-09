@@ -2,7 +2,27 @@
 
 ## [Unreleased]
 
+### QUEUED BREAKING CHANGES
+
+(none)
+
+## [0.6.0] - 2026-12-09
+
+### Breaking changes
+
+- **`png::StripCompressor` & `png::StripDecoder` type-safe framing:**
+  - Added [`png::StripKind`] (`NonFinal`, `Final`, with `from_is_last` / `is_final`) and [`png::StripHistory<'_>`] (`new` / `as_bytes`).
+  - Changed `StripCompressor::compress` / `compress_with_checkpoint` to take `(strip, output, kind: StripKind, stop, ...)` (replacing the positional `bool` between `strip` and `output`).
+  - Changed `StripCompressor::compress_with_history` / `compress_with_history_and_checkpoint` to take `(history: StripHistory<'_>, strip, output, kind: StripKind, stop, ...)` (replacing the single concatenated slice + `strip_start: usize` + `bool`).
+  - Replaced `StripDecoder::new(source, is_first, capacity)` with explicit constructors `StripDecoder::first_strip(source)` and `StripDecoder::continuation_strip(source)`, plus builder methods `.with_capacity(usize)` (default 64 KiB, lazily allocated) and `.with_history(StripHistory<'_>)` for independent decoding of primed continuation strips.
+- **`Adler32Hasher` twin symmetry with `Crc32Hasher`:**
+  - Renamed `Adler32Hasher::{write, finish, from_checksum}` to `update`, `finalize`, and `new_with_initial`, and added `Adler32Hasher::hash(&[u8]) -> u32` and `INITIAL = 1` (plus `Crc32Hasher::INITIAL = 0`). The `core::hash::Hasher` trait implementation is unchanged.
+
 ### Added
+
+- Add `StreamDecompressor::{input_consumed, output_written}` and matching `png::StripDecoder::{input_consumed, output_written}` exact byte accounting (preserving unread post-footer bytes on concatenated streams).
+- Add `png::StripDecoder::with_history(StripHistory<'_>)` so primed continuation strips from `StripCompressor::compress_with_history` can be decoded independently while keeping `adler32()` and `output_written()` scoped to the strip itself.
+- Add `CompressionLevel::from_effort(u32)` as an explicit alias for `CompressionLevel::new(u32)`.
 
 - Add cooperative `TimeBudget` (`Compressor::with_time_budget`,
   `set_time_budget`, `time_budget_expired`, and `png::StripCompressor`
@@ -16,11 +36,20 @@
   and count-only `deflate_scan_with_pulse` / `zlib_scan_with_pulse`.
 - Implement `enough::AsStopReason` on `CompressionError`, `DecompressionError`,
   `StreamError`, and `ScanError`.
+- Add zero-overhead-when-unused lazy progressive checkpoint callbacks
+  (`Checkpoint`, `CheckpointAction`) on `Compressor`
+  (`{deflate,zlib,gzip}_compress_with_checkpoint`) and `png::StripCompressor`
+  (`compress_with_checkpoint`, `compress_with_history_and_checkpoint`),
+  offering O(1) size/stagnation inspection (`deflate_bytes`, `zlib_bytes`,
+  `gzip_bytes`, `exact_bits`, `improved`, `stagnant_passes`), on-demand
+  serialization (`write_deflate_to`, `write_zlib_to`, `write_zlib_with_adler32`,
+  `write_gzip_to`), and bit-exact early finalization (`Finish`) or pruning
+  (`Cancel`) for parallel PNG filter co-optimization.
 
 ### Changed
 
-- Reduce full-optimal encode time in the match-cost loop and Huffman header
-  search while preserving parse costs and tie order.
+- All builds now forbid unsafe code. Existing Cargo manifests can continue
+  enabling `unchecked`, which is a deprecated compatibility flag.
 - Make `Turbo` efforts `1..=4` progressive via distinct skip-update limits
   (`3/8/16/48`) instead of producing identical output across `e1..=4`.
 - Separate byte-identical `CompressionLevel::libdeflate(10..=12)` from native
@@ -32,17 +61,8 @@
   dual-scored standard Zopfli search trajectory paired with expanded 32-combo
   precode/multi-strategy Huffman selection, 8-combo auto-type block splitting,
   small-block fixed-Huffman DP re-optimization, and a runs-only guard.
-
-### QUEUED BREAKING CHANGES
-
-(none)
-
-## [0.5.1]
-
-### Changed
-
-- All builds now forbid unsafe code. Existing Cargo manifests can continue
-  enabling `unchecked`, which is a deprecated compatibility flag.
+- Reduce full-optimal encode time in the match-cost loop, memory-bounded match
+  cache, and Huffman header search while preserving parse costs and tie order.
 - Speed up distance decoding for large whole-buffer inputs on Apple Silicon.
 - Reduce distance extra-bit decoding work in the large AVX-512 inflate path.
 - Reduce first-call allocation and speed up greedy and lazy compression
