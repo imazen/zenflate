@@ -312,7 +312,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Generate coverage
-        run: cargo llvm-cov --config profile.test.opt-level=0 --lcov --output-path lcov.info
+        env:
+          CARGO_PROFILE_TEST_OPT_LEVEL: "0"
+        run: cargo llvm-cov --lcov --output-path lcov.info
 
       - name: Upload to Codecov
         uses: codecov/codecov-action@v7
