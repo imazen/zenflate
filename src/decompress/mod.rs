@@ -8,8 +8,11 @@ mod scan;
 pub mod streaming;
 #[cfg(feature = "scan")]
 pub use scan::{ScanError, ScanOutcome, deflate_scan, zlib_scan};
+#[cfg(all(feature = "scan", feature = "alloc"))]
+pub use scan::{deflate_scan_with_pulse, zlib_scan_with_pulse};
 
 use crate::checksum;
+use crate::constants::DEFLATE_MAX_MATCH_LEN;
 use crate::error::DecompressionError;
 
 // ---------------------------------------------------------------------------
@@ -18,11 +21,19 @@ use crate::error::DecompressionError;
 
 pub(crate) const PRECODE_TABLEBITS: u32 = 7;
 const PRECODE_ENOUGH: usize = 128;
-// 12 bits (fdeflate's choice) measured no faster with double literals on
-// zenpng's 106 PNG inputs (median 1.045 vs 1.036 of fdeflate's time) and
-// slower on small images, where the bigger table costs more to build.
+// Streaming, fixed tables, and small one-shot inputs use the narrower table.
 pub(crate) const LITLEN_TABLEBITS: u32 = 11;
 const LITLEN_ENOUGH: usize = 2342;
+// RFC 1951 fixed literal and length codes have a maximum length of nine.
+#[cfg(feature = "alloc")]
+const FIXED_LITLEN_ENTRIES: usize = 1 << 9;
+#[cfg(feature = "alloc")]
+const WIDE_LITLEN_TABLEBITS: u32 = 12;
+// Maximum size for a 12-bit primary table with DEFLATE's longer-code subtables.
+#[cfg(feature = "alloc")]
+const WIDE_LITLEN_ENOUGH: usize = 4382;
+#[cfg(not(feature = "alloc"))]
+const WIDE_LITLEN_TABLEBITS: u32 = LITLEN_TABLEBITS;
 pub(crate) const OFFSET_TABLEBITS: u32 = 8;
 const OFFSET_ENOUGH: usize = 402;
 
@@ -36,6 +47,13 @@ pub(crate) const HUFFDEC_END_OF_BLOCK: u32 = 0x0000_2000;
 /// with `HUFFDEC_LITERAL`; bits 8-15 then overlap the exceptional flags, so
 /// test `HUFFDEC_LITERAL` before any of them.
 pub(crate) const HUFFDEC_DOUBLE_LITERAL: u32 = 0x4000_0000;
+
+/// A literal followed by a short length. Bits 23-30 hold the literal,
+/// bits 16-22 the length base, and bits 8-11 the combined codeword length.
+const HUFFDEC_LITERAL_LENGTH: u32 = 0x1000;
+
+// DEFLATE length symbol 285 has no extra bits and encodes exactly 258 bytes.
+const MAX_LENGTH_SYMBOL: usize = 285;
 
 // Bitstream constants (64-bit)
 pub(crate) const CONSUMABLE_NBITS: u32 = 56; // MAX_BITSLEFT(63) - 7
@@ -245,6 +263,8 @@ pub struct Decompressor {
     pub(crate) precode_decode_table: [u32; PRECODE_ENOUGH],
     pub(crate) lens: [u8; LENS_SIZE],
     pub(crate) litlen_decode_table: [u32; LITLEN_ENOUGH],
+    #[cfg(feature = "alloc")]
+    wide_litlen: Option<alloc::boxed::Box<[u32; WIDE_LITLEN_ENOUGH]>>,
     pub(crate) offset_decode_table: [u32; OFFSET_ENOUGH],
     pub(crate) sorted_syms: [u16; DEFLATE_MAX_NUM_SYMS],
     pub(crate) static_codes_loaded: bool,
@@ -281,6 +301,8 @@ impl Decompressor {
             precode_decode_table: [0; PRECODE_ENOUGH],
             lens: [0; LENS_SIZE],
             litlen_decode_table: [0; LITLEN_ENOUGH],
+            #[cfg(feature = "alloc")]
+            wide_litlen: None,
             offset_decode_table: [0; OFFSET_ENOUGH],
             sorted_syms: [0; DEFLATE_MAX_NUM_SYMS],
             static_codes_loaded: false,
@@ -308,9 +330,10 @@ impl Decompressor {
     pub(crate) fn load_static_tables(&mut self) -> bool {
         #[cfg(feature = "std")]
         {
+            const FIXED_OFFSET_ENTRIES: usize = 1 << OFFSET_TABLEBITS;
             struct StaticTables {
-                litlen: [u32; LITLEN_ENOUGH],
-                offset: [u32; OFFSET_ENOUGH],
+                litlen: [u32; FIXED_LITLEN_ENTRIES],
+                offset: [u32; FIXED_OFFSET_ENTRIES],
                 litlen_tablebits: u32,
             }
             static CACHE: std::sync::OnceLock<Option<Box<StaticTables>>> =
@@ -319,15 +342,15 @@ impl Decompressor {
                 let mut d = Box::new(Decompressor::new());
                 d.build_static_tables().then(|| {
                     Box::new(StaticTables {
-                        litlen: d.litlen_decode_table,
-                        offset: d.offset_decode_table,
+                        litlen: *d.litlen_decode_table.first_chunk().unwrap(),
+                        offset: *d.offset_decode_table.first_chunk().unwrap(),
                         litlen_tablebits: d.litlen_tablebits,
                     })
                 })
             });
             if let Some(t) = cached {
-                self.litlen_decode_table = t.litlen;
-                self.offset_decode_table = t.offset;
+                self.litlen_decode_table[..FIXED_LITLEN_ENTRIES].copy_from_slice(&t.litlen);
+                self.offset_decode_table[..FIXED_OFFSET_ENTRIES].copy_from_slice(&t.offset);
                 self.litlen_tablebits = t.litlen_tablebits;
                 return true;
             }
@@ -418,6 +441,14 @@ impl Decompressor {
         self.checksum_matched
     }
 
+    #[inline]
+    fn effective_out_limit(&self, output_len: usize) -> usize {
+        match self.max_output_size {
+            Some(max) if max < output_len => max,
+            _ => output_len,
+        }
+    }
+
     /// Decompress raw DEFLATE data.
     ///
     /// DEFLATE is self-terminating, so the input slice may extend past the
@@ -438,9 +469,40 @@ impl Decompressor {
         output: &mut [u8],
         stop: impl enough::Stop,
     ) -> Result<DecompressOutcome, DecompressionError> {
-        self.checksum_matched = None;
         let stop = (&stop as &dyn enough::Stop).live();
-        let (input_consumed, output_written) = self.deflate_decompress_core(input, output, stop)?;
+        self.deflate_decompress_inner(input, output, DecodeControl::from_stop(stop))
+    }
+
+    /// Decompress raw DEFLATE data while reporting output-byte progress and
+    /// checking cancellation through a [`how_far::Pulse`].
+    ///
+    /// Before decoding starts, sets an estimated total from the effective
+    /// output limit (`min(output.len(), max_output_size)`), advances by decoded
+    /// output bytes at block boundaries and every 16 KiB in the tail loop, and
+    /// revises the total to [`how_far::Total::Exact`] on `Ok`.
+    #[cfg(feature = "alloc")]
+    pub fn deflate_decompress_with_pulse(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<DecompressOutcome, DecompressionError> {
+        let ctl = DecodeControl::from_pulse(pulse);
+        ctl.set_estimated_total(self.effective_out_limit(output.len()));
+        let outcome = self.deflate_decompress_inner(input, output, ctl)?;
+        ctl.set_exact_total(outcome.output_written);
+        Ok(outcome)
+    }
+
+    fn deflate_decompress_inner(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        ctl: DecodeControl<'_>,
+    ) -> Result<DecompressOutcome, DecompressionError> {
+        self.checksum_matched = None;
+        let (input_consumed, output_written) =
+            self.deflate_decompress_dispatch(input, output, ctl)?;
         Ok(DecompressOutcome {
             input_consumed,
             output_written,
@@ -460,6 +522,33 @@ impl Decompressor {
         input: &[u8],
         output: &mut [u8],
         stop: impl enough::Stop,
+    ) -> Result<DecompressOutcome, DecompressionError> {
+        let stop = (&stop as &dyn enough::Stop).live();
+        self.zlib_decompress_inner(input, output, DecodeControl::from_stop(stop))
+    }
+
+    /// Decompress zlib-wrapped data while reporting output-byte progress and
+    /// checking cancellation through a [`how_far::Pulse`].
+    ///
+    /// See [`deflate_decompress_with_pulse`](Self::deflate_decompress_with_pulse).
+    #[cfg(feature = "alloc")]
+    pub fn zlib_decompress_with_pulse(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<DecompressOutcome, DecompressionError> {
+        let ctl = DecodeControl::from_pulse(pulse);
+        let outcome = self.zlib_decompress_inner(input, output, ctl)?;
+        ctl.set_exact_total(outcome.output_written);
+        Ok(outcome)
+    }
+
+    fn zlib_decompress_inner(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        ctl: DecodeControl<'_>,
     ) -> Result<DecompressOutcome, DecompressionError> {
         self.checksum_matched = None;
         let hdr_err = DecompressionError::InvalidHeader;
@@ -483,10 +572,10 @@ impl Decompressor {
             return Err(hdr_err);
         }
 
+        ctl.set_estimated_total(self.effective_out_limit(output.len()));
         let deflate_data = &input[2..input.len() - ZLIB_FOOTER_SIZE];
-        let stop = (&stop as &dyn enough::Stop).live();
         let (deflate_consumed, output_written) =
-            self.deflate_decompress_core(deflate_data, output, stop)?;
+            self.deflate_decompress_dispatch(deflate_data, output, ctl)?;
 
         // Verify Adler-32 (big-endian, after DEFLATE data)
         let footer_start = 2 + deflate_consumed;
@@ -525,6 +614,35 @@ impl Decompressor {
         input: &[u8],
         output: &mut [u8],
         stop: impl enough::Stop,
+    ) -> Result<DecompressOutcome, DecompressionError> {
+        let stop = (&stop as &dyn enough::Stop).live();
+        self.gzip_decompress_inner(input, output, DecodeControl::from_stop(stop))
+    }
+
+    /// Decompress gzip-wrapped data while reporting output-byte progress and
+    /// checking cancellation through a [`how_far::Pulse`].
+    ///
+    /// Uses the gzip trailer's ISIZE hint (capped by the effective output
+    /// limit) as the initial [`how_far::Total::Estimated`] total, then revises
+    /// to [`how_far::Total::Exact`] on `Ok`.
+    #[cfg(feature = "alloc")]
+    pub fn gzip_decompress_with_pulse(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<DecompressOutcome, DecompressionError> {
+        let ctl = DecodeControl::from_pulse(pulse);
+        let outcome = self.gzip_decompress_inner(input, output, ctl)?;
+        ctl.set_exact_total(outcome.output_written);
+        Ok(outcome)
+    }
+
+    fn gzip_decompress_inner(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        ctl: DecodeControl<'_>,
     ) -> Result<DecompressOutcome, DecompressionError> {
         self.checksum_matched = None;
         let hdr_err = DecompressionError::InvalidHeader;
@@ -605,9 +723,21 @@ impl Decompressor {
         if pos > deflate_end {
             return Err(hdr_err);
         }
-        let stop = (&stop as &dyn enough::Stop).live();
+        let out_limit = self.effective_out_limit(output.len());
+        let trailer_isize = u32::from_le_bytes([
+            input[deflate_end + 4],
+            input[deflate_end + 5],
+            input[deflate_end + 6],
+            input[deflate_end + 7],
+        ]) as usize;
+        let est = if trailer_isize == 0 && deflate_end - pos > 16 {
+            out_limit
+        } else {
+            trailer_isize.min(out_limit)
+        };
+        ctl.set_estimated_total(est);
         let (deflate_consumed, output_written) =
-            self.deflate_decompress_core(&input[pos..deflate_end], output, stop)?;
+            self.deflate_decompress_dispatch(&input[pos..deflate_end], output, ctl)?;
 
         let footer_start = pos + deflate_consumed;
 
@@ -647,6 +777,17 @@ impl Decompressor {
 // Bitstream refill
 // ---------------------------------------------------------------------------
 
+/// Input cursor advance for a full bit-buffer refill.
+#[inline(always)]
+fn refill_input_advance(bitsleft: u32) -> usize {
+    // The complemented byte count benchmarks faster on x86-64.
+    if cfg!(target_arch = "x86_64") {
+        ((!bitsleft >> 3) & 7) as usize
+    } else {
+        7 - ((bitsleft as usize >> 3) & 7)
+    }
+}
+
 /// Refill the bitbuffer to have at least CONSUMABLE_NBITS (56) bits.
 /// Uses branchless word refill when 8 bytes are available, otherwise
 /// falls back to byte-at-a-time with overread tracking.
@@ -662,7 +803,7 @@ pub(crate) fn refill_bits(
         // Branchless refill: read 8 bytes, merge, advance by consumed bytes
         let word = crate::fast_bytes::load_u64_le(input, *in_pos);
         *bitbuf |= word << *bitsleft;
-        *in_pos += 7 - ((*bitsleft as usize >> 3) & 7);
+        *in_pos += refill_input_advance(*bitsleft);
         *bitsleft |= 56; // MAX_BITSLEFT & !7
     } else {
         // Byte-at-a-time fallback near end of input
@@ -695,7 +836,16 @@ pub(crate) fn refill_bits_fast(
 ) {
     let word = crate::fast_bytes::load_u64_le(input, *in_pos);
     *bitbuf |= word << *bitsleft;
-    *in_pos += 7 - ((*bitsleft as usize >> 3) & 7);
+    *in_pos += refill_input_advance(*bitsleft);
+    *bitsleft |= 56;
+}
+
+/// Refill from the remaining input after checking the fast loop's read margin.
+#[inline(always)]
+fn refill_bits_fast_slice(bitbuf: &mut u64, bitsleft: &mut u32, input: &mut &[u8]) {
+    let word = u64::from_le_bytes(*input.first_chunk::<8>().unwrap());
+    *bitbuf |= word << *bitsleft;
+    *input = &input[refill_input_advance(*bitsleft)..];
     *bitsleft |= 56;
 }
 
@@ -784,21 +934,19 @@ pub(crate) fn add_double_literals(table: &mut [u32], table_bits: u32) {
     }
 }
 
-/// Fastloop match copy in fixed-size chunks (each compiles to vector loads and
-/// stores, no `memmove` call), as image-rs's fdeflate does with 16-byte
-/// chunks. Requires `out_pos + length + 31 <= output.len()` (the fastloop
-/// margin).
+/// Fastloop match copy. Requires `out_pos + length + 31 <= output.len()`
+/// for the fixed-size copies' scratch bytes.
 ///
-/// - offset >= 32: 32-byte chunks; they don't overlap their source. (Measured
-///   faster than 16-byte chunks on Core Ultra 7 265K, Ryzen 7950X and
-///   Neoverse-N1, `examples/png_inflate.rs`.)
-/// - offset 16..=31: 16-byte chunks; they don't overlap their source.
-/// - offset 1: a run; 16-byte splats of the byte.
+/// - Long non-overlapping matches use one bulk copy.
+/// - offset >= 32: 32-byte chunks. (Measured faster than 16-byte chunks on
+///   Core Ultra 7 265K, Ryzen 7950X and Neoverse-N1, `examples/png_inflate.rs`.)
+/// - offset 16..=31: 16-byte chunks.
+/// - offset 1: fill the run with its repeated byte.
 /// - offset 2..=15: 16-byte copies stepping by `offset`: each chunk's first
 ///   `offset` bytes come from output that is already final, and the rest are
 ///   overwritten by the next chunk.
 #[inline(always)]
-pub(crate) fn fastloop_match_copy(
+pub(crate) fn fastloop_match_copy<const ONE_SHOT: bool>(
     output: &mut [u8],
     out_pos: usize,
     src_start: usize,
@@ -806,6 +954,10 @@ pub(crate) fn fastloop_match_copy(
     offset: usize,
 ) {
     if offset >= 32 {
+        if length >= 128 && offset >= length {
+            output.copy_within(src_start..src_start + length, out_pos);
+            return;
+        }
         let mut i = 0;
         loop {
             output.copy_within(src_start + i..src_start + i + 32, out_pos + i);
@@ -824,14 +976,24 @@ pub(crate) fn fastloop_match_copy(
             }
         }
     } else if offset == 1 {
-        let splat = [output[src_start]; 16];
-        let mut i = 0;
-        loop {
-            output[out_pos + i..out_pos + i + 16].copy_from_slice(&splat);
-            i += 16;
-            if i >= length {
-                break;
-            }
+        let byte = output[src_start];
+        if ONE_SHOT && cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) && length <= 64 {
+            // Two stores cover the run. The fast loop reserves space for
+            // the scratch bytes written past runs shorter than 32 bytes.
+            let splat = [byte; 32];
+            let tail = out_pos + length.saturating_sub(32);
+            output[out_pos..out_pos + 32].copy_from_slice(&splat);
+            output[tail..tail + 32].copy_from_slice(&splat);
+        } else {
+            output[out_pos..out_pos + length].fill(byte);
+        }
+    } else if ONE_SHOT && offset == 3 && length >= 3 {
+        let [a, b, c] = *output[src_start..].first_chunk::<3>().unwrap();
+        let pattern = [
+            a, b, c, a, b, c, a, b, c, a, b, c, a, b, c, a, b, c, a, b, c, a, b, c,
+        ];
+        for dest in (out_pos..out_pos + length).step_by(pattern.len()) {
+            output[dest..dest + pattern.len()].copy_from_slice(&pattern);
         }
     } else {
         let mut i = 0;
@@ -841,6 +1003,36 @@ pub(crate) fn fastloop_match_copy(
             if i >= length {
                 break;
             }
+        }
+    }
+}
+
+/// Copy with a fixed chunk width. For overlaps, advance only by the
+/// bytes already final so the next chunk replaces the scratch bytes.
+#[inline(always)]
+fn fastloop_match_copy_16(
+    output: &mut [u8],
+    out_pos: usize,
+    src_start: usize,
+    length: usize,
+    offset: usize,
+) {
+    if offset == 1 {
+        let byte = output[src_start];
+        output[out_pos..out_pos + length].fill(byte);
+        return;
+    }
+    if length >= 128 && offset >= length {
+        output.copy_within(src_start..src_start + length, out_pos);
+        return;
+    }
+    let step = offset.min(16);
+    let mut i = 0;
+    loop {
+        output.copy_within(src_start + i..src_start + i + 16, out_pos + i);
+        i += step;
+        if i >= length {
+            break;
         }
     }
 }
@@ -896,6 +1088,70 @@ fn fill_double_pairs_at_len(
     }
 }
 
+/// Fuse a preceding literal with a short-length entry as the table grows.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn fill_literal_lengths_at_len(
+    table: &mut [u32],
+    short_lits: &[(u16, u8); 256],
+    lit_start: &[u16; DEFLATE_MAX_CODEWORD_LEN + 1],
+    lit_end: &[u16; DEFLATE_MAX_CODEWORD_LEN + 1],
+    short_lengths: &[(u16, u32); 24],
+    length_start: &[u8; DEFLATE_MAX_CODEWORD_LEN + 1],
+    length_end: &[u8; DEFLATE_MAX_CODEWORD_LEN + 1],
+    min_lit_len: u32,
+    len: u32,
+) {
+    for l1 in min_lit_len as usize..len as usize {
+        let l2 = len as usize - l1;
+        let first = &short_lits[lit_start[l1] as usize..lit_end[l1] as usize];
+        let second = &short_lengths[length_start[l2] as usize..length_end[l2] as usize];
+        if second.is_empty() {
+            continue;
+        }
+        for &(literal_code, literal_byte) in first {
+            let prefix = HUFFDEC_LITERAL_LENGTH | ((literal_byte as u32) << 23) | (len << 8);
+            for &(length_code, entry) in second {
+                table[literal_code as usize | ((length_code as usize) << l1)] =
+                    prefix | (entry & 0x007F0000) | ((entry & 0xFF) + l1 as u32);
+            }
+        }
+    }
+}
+
+/// Encode a maximum-length, distance-one match as a single primary entry.
+/// Search only the codeword prefixes, then fill their repetitions in the table.
+fn add_maximum_runs(
+    litlen: &mut [u32],
+    offsets: &[u32],
+    table_bits: u32,
+    length_bits: u32,
+    offset_bits: u32,
+) {
+    let bits = length_bits + offset_bits;
+    if length_bits == 0 || offset_bits == 0 || bits > table_bits || offset_bits > OFFSET_TABLEBITS {
+        return;
+    }
+    let length_entry = (DEFLATE_MAX_MATCH_LEN << 16) | (length_bits << 8) | length_bits;
+    let offset_entry = (1 << 16) | (offset_bits << 8) | offset_bits;
+    let Some(length_code) = litlen[..1 << length_bits]
+        .iter()
+        .position(|&entry| entry == length_entry)
+    else {
+        return;
+    };
+    let Some(offset_code) = offsets[..1 << offset_bits]
+        .iter()
+        .position(|&entry| entry == offset_entry)
+    else {
+        return;
+    };
+    let first = length_code | (offset_code << length_bits);
+    for index in (first..1 << table_bits).step_by(1 << bits) {
+        litlen[index] = HUFFDEC_EXCEPTIONAL | bits;
+    }
+}
+
 /// Build a Huffman decode table from codeword lengths.
 ///
 /// Returns true on success, false if the lengths don't form a valid code.
@@ -911,7 +1167,7 @@ pub(crate) fn build_decode_table(
     sorted_syms: &mut [u16],
     table_bits_ret: Option<&mut u32>,
 ) -> bool {
-    build_decode_table_inner::<false>(
+    build_decode_table_inner::<false, false>(
         decode_table,
         lens,
         num_syms,
@@ -931,6 +1187,7 @@ pub(crate) fn build_decode_table(
 /// written (so callers can keep `litlen_doubles = false` on high-entropy blocks
 /// with no short literal pairs). Produces a table bit-for-bit identical to
 /// `build_decode_table` followed by `add_double_literals`.
+#[cfg(any(feature = "alloc", test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_litlen_decode_table_with_doubles(
     decode_table: &mut [u32],
@@ -943,7 +1200,32 @@ pub(crate) fn build_litlen_decode_table_with_doubles(
     table_bits_ret: &mut u32,
     any_doubles_ret: &mut bool,
 ) -> bool {
-    build_decode_table_inner::<true>(
+    build_litlen_decode_table_with_pairs::<false>(
+        decode_table,
+        lens,
+        num_syms,
+        decode_results,
+        table_bits,
+        max_codeword_len,
+        sorted_syms,
+        table_bits_ret,
+        any_doubles_ret,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_litlen_decode_table_with_pairs<const ADD_LENGTHS: bool>(
+    decode_table: &mut [u32],
+    lens: &[u8],
+    num_syms: usize,
+    decode_results: &[u32],
+    table_bits: u32,
+    max_codeword_len: u32,
+    sorted_syms: &mut [u16],
+    table_bits_ret: &mut u32,
+    any_doubles_ret: &mut bool,
+) -> bool {
+    build_decode_table_inner::<true, ADD_LENGTHS>(
         decode_table,
         lens,
         num_syms,
@@ -957,7 +1239,7 @@ pub(crate) fn build_litlen_decode_table_with_doubles(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_decode_table_inner<const ADD_DOUBLES: bool>(
+fn build_decode_table_inner<const ADD_DOUBLES: bool, const ADD_LENGTHS: bool>(
     decode_table: &mut [u32],
     lens: &[u8],
     num_syms: usize,
@@ -1037,6 +1319,10 @@ fn build_decode_table_inner<const ADD_DOUBLES: bool>(
     let mut lit_end = [0u16; DEFLATE_MAX_CODEWORD_LEN + 1];
     let mut min_lit_len = u32::MAX;
     let mut any_doubles = false;
+    let mut short_lengths = [(0u16, 0u32); 24];
+    let mut short_length_len = 0usize;
+    let mut length_start = [0u8; DEFLATE_MAX_CODEWORD_LEN + 1];
+    let mut length_end = [0u8; DEFLATE_MAX_CODEWORD_LEN + 1];
 
     // Complete code. Fill main table entries with incremental doubling.
     let mut codeword: u32 = 0;
@@ -1051,9 +1337,17 @@ fn build_decode_table_inner<const ADD_DOUBLES: bool>(
         if ADD_DOUBLES {
             lit_start[len as usize] = short_lit_len as u16;
         }
+        if ADD_LENGTHS {
+            length_start[len as usize] = short_length_len as u8;
+        }
         loop {
             let sym = sorted_syms[sorted_pos] as u32;
-            decode_table[codeword as usize] = make_decode_table_entry(decode_results, sym, len);
+            let entry = make_decode_table_entry(decode_results, sym, len);
+            decode_table[codeword as usize] = entry;
+            if ADD_LENGTHS && (257..281).contains(&sym) && len < table_bits {
+                short_lengths[short_length_len] = (codeword as u16, entry);
+                short_length_len += 1;
+            }
             sorted_pos += 1;
 
             if ADD_DOUBLES && sym < 256 && len < table_bits {
@@ -1067,6 +1361,9 @@ fn build_decode_table_inner<const ADD_DOUBLES: bool>(
             if codeword == cur_table_end - 1 {
                 if ADD_DOUBLES {
                     lit_end[len as usize] = short_lit_len as u16;
+                    if ADD_LENGTHS {
+                        length_end[len as usize] = short_length_len as u8;
+                    }
                     fill_double_pairs_at_len(
                         decode_table,
                         &short_lits,
@@ -1076,6 +1373,19 @@ fn build_decode_table_inner<const ADD_DOUBLES: bool>(
                         len,
                         &mut any_doubles,
                     );
+                    if ADD_LENGTHS {
+                        fill_literal_lengths_at_len(
+                            decode_table,
+                            &short_lits,
+                            &lit_start,
+                            &lit_end,
+                            &short_lengths,
+                            &length_start,
+                            &length_end,
+                            min_lit_len,
+                            len,
+                        );
+                    }
                 }
                 // Last codeword (all 1's) — double table to fill remaining
                 while len < table_bits {
@@ -1092,6 +1402,19 @@ fn build_decode_table_inner<const ADD_DOUBLES: bool>(
                             len,
                             &mut any_doubles,
                         );
+                        if ADD_LENGTHS {
+                            fill_literal_lengths_at_len(
+                                decode_table,
+                                &short_lits,
+                                &lit_start,
+                                &lit_end,
+                                &short_lengths,
+                                &length_start,
+                                &length_end,
+                                min_lit_len,
+                                len,
+                            );
+                        }
                     }
                 }
                 if let Some(d) = any_doubles_ret {
@@ -1113,6 +1436,9 @@ fn build_decode_table_inner<const ADD_DOUBLES: bool>(
 
         if ADD_DOUBLES {
             lit_end[len as usize] = short_lit_len as u16;
+            if ADD_LENGTHS {
+                length_end[len as usize] = short_length_len as u8;
+            }
             fill_double_pairs_at_len(
                 decode_table,
                 &short_lits,
@@ -1122,6 +1448,19 @@ fn build_decode_table_inner<const ADD_DOUBLES: bool>(
                 len,
                 &mut any_doubles,
             );
+            if ADD_LENGTHS {
+                fill_literal_lengths_at_len(
+                    decode_table,
+                    &short_lits,
+                    &lit_start,
+                    &lit_end,
+                    &short_lengths,
+                    &length_start,
+                    &length_end,
+                    min_lit_len,
+                    len,
+                );
+            }
         }
 
         // Advance to next codeword length
@@ -1145,6 +1484,19 @@ fn build_decode_table_inner<const ADD_DOUBLES: bool>(
                     len,
                     &mut any_doubles,
                 );
+                if ADD_LENGTHS {
+                    fill_literal_lengths_at_len(
+                        decode_table,
+                        &short_lits,
+                        &lit_start,
+                        &lit_end,
+                        &short_lengths,
+                        &length_start,
+                        &length_end,
+                        min_lit_len,
+                        len,
+                    );
+                }
             }
         }
     }
@@ -1208,15 +1560,121 @@ fn build_decode_table_inner<const ADD_DOUBLES: bool>(
 }
 
 // ---------------------------------------------------------------------------
+// Cooperative cancellation and optional progress reporting for decoding
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct DecodeReport<'a> {
+    #[cfg(feature = "alloc")]
+    pulse: Option<&'a dyn how_far::Pulse>,
+    #[cfg(not(feature = "alloc"))]
+    _marker: core::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> DecodeReport<'a> {
+    #[inline(always)]
+    const fn none() -> Self {
+        Self {
+            #[cfg(feature = "alloc")]
+            pulse: None,
+            #[cfg(not(feature = "alloc"))]
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    fn report_up_to(self, out_pos: usize, reported_out: &mut usize) {
+        #[cfg(feature = "alloc")]
+        if let Some(p) = self.pulse {
+            let delta = out_pos.saturating_sub(*reported_out);
+            if delta > 0 {
+                p.advance(delta as u64);
+                *reported_out = out_pos;
+            }
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            let _ = (out_pos, reported_out);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DecodeControl<'a> {
+    stop: Option<&'a dyn enough::Stop>,
+    report: DecodeReport<'a>,
+}
+
+impl<'a> DecodeControl<'a> {
+    #[inline(always)]
+    const fn from_stop(stop: Option<&'a dyn enough::Stop>) -> Self {
+        Self {
+            stop,
+            report: DecodeReport::none(),
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    fn from_pulse(pulse: &'a dyn how_far::Pulse) -> Self {
+        let stop = if pulse.may_stop() {
+            Some(pulse as &dyn enough::Stop)
+        } else {
+            None
+        };
+        let report = DecodeReport {
+            pulse: if how_far::Report::may_report(pulse) {
+                Some(pulse)
+            } else {
+                None
+            },
+        };
+        Self { stop, report }
+    }
+
+    #[inline(always)]
+    fn set_estimated_total(self, est: usize) {
+        #[cfg(feature = "alloc")]
+        if let Some(p) = self.report.pulse {
+            let _ = p.set_total(how_far::Total::Estimated(est as u64));
+        }
+        #[cfg(not(feature = "alloc"))]
+        let _ = est;
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    fn set_exact_total(self, exact: usize) {
+        if let Some(p) = self.report.pulse {
+            let _ = p.set_total(how_far::Total::Exact(exact as u64));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Core DEFLATE decompression (generic loop only — no fastloop yet)
 // ---------------------------------------------------------------------------
 
 impl Decompressor {
+    #[inline(always)]
+    fn deflate_decompress_dispatch(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        ctl: DecodeControl<'_>,
+    ) -> Result<(usize, usize), DecompressionError> {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if input.len() >= ONESHOT_COPY_16_MIN_INPUT {
+            return self.deflate_decompress_core_copy_16(input, output, ctl);
+        }
+        self.deflate_decompress_core(input, output, ctl)
+    }
+
     fn deflate_decompress_core(
         &mut self,
         input: &[u8],
         output: &mut [u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: DecodeControl<'_>,
     ) -> Result<(usize, usize), DecompressionError> {
         // x86-64-v4 (AVX-512) build of this loop for inputs of 16 KiB and up.
         // Time vs fdeflate on zenpng's 106 PNG streams, Ryzen 9 9950X3D (Zen
@@ -1229,27 +1687,131 @@ impl Decompressor {
             if input.len() >= ONESHOT_V4_MIN_INPUT
                 && let Some(token) = archmage::X64V4Token::summon()
             {
-                return oneshot_v4::core_v4(token, self, input, output, stop);
+                return oneshot_v4::core_v4(token, self, input, output, ctl);
             }
         }
-        match stop {
-            Some(stop) => self.deflate_decompress_core_impl(input, output, &stop),
-            None => self.deflate_decompress_core_impl(input, output, &enough::Unstoppable),
+        match (wants_double_literals(input.len()), ctl.stop) {
+            (false, Some(stop)) => self.deflate_decompress_core_impl::<false, false, false>(
+                input, output, &stop, ctl.report,
+            ),
+            (false, None) => self.deflate_decompress_core_impl::<false, false, false>(
+                input,
+                output,
+                &enough::Unstoppable,
+                ctl.report,
+            ),
+            (true, Some(stop)) => self.deflate_decompress_core_impl::<true, false, false>(
+                input, output, &stop, ctl.report,
+            ),
+            (true, None) => self.deflate_decompress_core_impl::<true, false, false>(
+                input,
+                output,
+                &enough::Unstoppable,
+                ctl.report,
+            ),
         }
     }
 
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cold]
+    #[inline(never)]
+    fn deflate_decompress_core_copy_16(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        ctl: DecodeControl<'_>,
+    ) -> Result<(usize, usize), DecompressionError> {
+        #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+        {
+            use archmage::SimdToken;
+            if let Some(token) = archmage::X64V4Token::summon() {
+                return oneshot_v4::core_v4_copy_16(token, self, input, output, ctl);
+            }
+        }
+        self.deflate_decompress_core_impl::<true, false, true>(input, output, &ctl.stop, ctl.report)
+    }
+
     #[inline(always)]
-    fn deflate_decompress_core_impl(
+    fn one_shot_litlen<const COMPOUND: bool>(&self) -> &[u32] {
+        #[cfg(feature = "alloc")]
+        if COMPOUND {
+            return self.wide_litlen.as_deref().unwrap();
+        }
+        &self.litlen_decode_table
+    }
+
+    #[inline(always)]
+    fn deflate_decompress_core_impl<
+        const COMPOUND: bool,
+        const FUSE_MAX_RUNS: bool,
+        const COPY_16: bool,
+    >(
         &mut self,
         input: &[u8],
         output: &mut [u8],
         stop: &impl enough::Stop,
+        report: DecodeReport<'_>,
+    ) -> Result<(usize, usize), DecompressionError> {
+        self.deflate_decompress_core_with_offset::<COMPOUND, FUSE_MAX_RUNS, COPY_16>(
+            input,
+            output,
+            stop,
+            report,
+            #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+            |word, packed| {
+                let entry = packed as u32;
+                extract_varbits8(word, entry) >> ((entry >> 8) as u8 as u64)
+            },
+        )
+    }
+
+    #[inline(always)]
+    fn deflate_decompress_core_with_offset<
+        const COMPOUND: bool,
+        const FUSE_MAX_RUNS: bool,
+        const COPY_16: bool,
+    >(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        stop: &impl enough::Stop,
+        report: DecodeReport<'_>,
+        #[cfg(all(feature = "avx512", target_arch = "x86_64"))] offset_extra: impl Fn(u64, u64) -> u64,
     ) -> Result<(usize, usize), DecompressionError> {
         // No x86-64-v3 build of this loop (unlike the streaming decoder):
         // measured 1.8-2.5% slower on Core Ultra 7 265K, while streaming
         // gained 3.5%. v4 is above.
+        #[cfg(feature = "alloc")]
+        if COMPOUND {
+            let table = self.wide_litlen.get_or_insert_with(|| {
+                alloc::vec![0; WIDE_LITLEN_ENOUGH]
+                    .into_boxed_slice()
+                    .try_into()
+                    .unwrap_or_else(|_| unreachable!())
+            });
+            if self.static_codes_loaded {
+                table[..FIXED_LITLEN_ENTRIES]
+                    .copy_from_slice(&self.litlen_decode_table[..FIXED_LITLEN_ENTRIES]);
+            }
+        }
+        const WIDE_OFFSET_BITS: u32 = 11;
+        // Each complete subtable needs at least two of the 32 distance symbols.
+        const WIDE_OFFSET_LEN: usize = (1 << WIDE_OFFSET_BITS)
+            + (DEFLATE_NUM_OFFSET_SYMS / 2)
+                * (1 << (DEFLATE_MAX_CODEWORD_LEN - WIDE_OFFSET_BITS as usize));
+        // The wider table helps the large decoder on Apple Silicon.
+        let wide_distances = COPY_16 && cfg!(all(target_arch = "aarch64", target_os = "macos"));
+        let offset_bits = if wide_distances {
+            WIDE_OFFSET_BITS
+        } else {
+            OFFSET_TABLEBITS
+        };
+        let mut wide_offsets = [0u32; WIDE_OFFSET_LEN];
+        #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+        let mut packed_offsets = [0u64; OFFSET_ENOUGH];
         let mut in_pos: usize = 0;
         let mut out_pos: usize = 0;
+        let mut reported_out: usize = 0;
         let mut bitbuf: u64 = 0;
         let mut bitsleft: u32 = 0;
         let mut overread_count: usize = 0;
@@ -1389,12 +1951,17 @@ impl Decompressor {
                 }
 
                 // Build offset table first (uses lens[num_litlen_syms..])
+                let offsets: &mut [u32] = if wide_distances {
+                    &mut wide_offsets
+                } else {
+                    &mut self.offset_decode_table
+                };
                 if !build_decode_table(
-                    &mut self.offset_decode_table,
+                    offsets,
                     &self.lens[num_litlen_syms..],
                     num_offset_syms,
                     &OFFSET_DECODE_RESULTS,
-                    OFFSET_TABLEBITS,
+                    offset_bits,
                     15,
                     &mut self.sorted_syms,
                     None,
@@ -1404,13 +1971,22 @@ impl Decompressor {
                 // Build litlen table (may overwrite lens via aliasing in C,
                 // but in Rust they're separate arrays so no issue)
                 self.litlen_doubles = false;
-                let ok = if wants_double_literals(input.len() - in_pos) {
-                    build_litlen_decode_table_with_doubles(
-                        &mut self.litlen_decode_table,
+                let use_compound = COMPOUND && wants_double_literals(input.len() - in_pos);
+                #[cfg(feature = "alloc")]
+                let litlen: &mut [u32] = if COMPOUND {
+                    self.wide_litlen.as_deref_mut().unwrap()
+                } else {
+                    &mut self.litlen_decode_table
+                };
+                #[cfg(not(feature = "alloc"))]
+                let litlen = &mut self.litlen_decode_table;
+                let ok = if use_compound {
+                    build_litlen_decode_table_with_pairs::<true>(
+                        litlen,
                         &self.lens,
                         num_litlen_syms,
                         &LITLEN_DECODE_RESULTS,
-                        LITLEN_TABLEBITS,
+                        WIDE_LITLEN_TABLEBITS,
                         15,
                         &mut self.sorted_syms,
                         &mut self.litlen_tablebits,
@@ -1418,7 +1994,7 @@ impl Decompressor {
                     )
                 } else {
                     build_decode_table(
-                        &mut self.litlen_decode_table,
+                        litlen,
                         &self.lens,
                         num_litlen_syms,
                         &LITLEN_DECODE_RESULTS,
@@ -1430,6 +2006,15 @@ impl Decompressor {
                 };
                 if !ok {
                     return Err(bad);
+                }
+                if FUSE_MAX_RUNS && use_compound && num_litlen_syms > MAX_LENGTH_SYMBOL {
+                    add_maximum_runs(
+                        litlen,
+                        offsets,
+                        self.litlen_tablebits,
+                        self.lens[MAX_LENGTH_SYMBOL].into(),
+                        self.lens[num_litlen_syms].into(),
+                    );
                 }
             } else if block_type == DEFLATE_BLOCKTYPE_UNCOMPRESSED {
                 // --- Uncompressed block ---
@@ -1466,6 +2051,7 @@ impl Decompressor {
                 output[out_pos..out_pos + len].copy_from_slice(&input[in_pos..in_pos + len]);
                 in_pos += len;
                 out_pos += len;
+                report.report_up_to(out_pos, &mut reported_out);
 
                 if is_final {
                     break;
@@ -1486,15 +2072,61 @@ impl Decompressor {
                     if self.litlen_doubles {
                         add_double_literals(&mut self.litlen_decode_table, self.litlen_tablebits);
                     }
+                    #[cfg(feature = "alloc")]
+                    if COMPOUND {
+                        self.wide_litlen.as_deref_mut().unwrap()[..FIXED_LITLEN_ENTRIES]
+                            .copy_from_slice(&self.litlen_decode_table[..FIXED_LITLEN_ENTRIES]);
+                    }
                 }
             } else {
                 return Err(bad);
             }
 
+            if wide_distances && self.static_codes_loaded {
+                let (chunks, _) = wide_offsets[..1 << WIDE_OFFSET_BITS]
+                    .as_chunks_mut::<{ 1 << OFFSET_TABLEBITS }>();
+                for chunk in chunks {
+                    chunk.copy_from_slice(&self.offset_decode_table[..1 << OFFSET_TABLEBITS]);
+                }
+            }
+            let offsets: &[u32] = if wide_distances {
+                &wide_offsets
+            } else {
+                &self.offset_decode_table
+            };
+            #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+            if COPY_16 && FUSE_MAX_RUNS {
+                // The large AVX-512 path uses BMI1 to extract the extra
+                // bits. Keep the control word next to its offset entry.
+                for (packed, &entry) in packed_offsets.iter_mut().zip(offsets) {
+                    let control = if entry & HUFFDEC_EXCEPTIONAL != 0 {
+                        0
+                    } else {
+                        let start = (entry >> 8) & 0xFF;
+                        let count = (entry & 0xFF) - start;
+                        start | (count << 8)
+                    };
+                    *packed = (u64::from(control) << 32) | u64::from(entry);
+                }
+            }
+            #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+            let read_offset = |index: u64| {
+                if COPY_16 && FUSE_MAX_RUNS {
+                    packed_offsets[index as usize]
+                } else {
+                    u64::from(table_lookup(offsets, index))
+                }
+            };
             // --- Fastloop + generic decode loop (literals and matches) ---
             // The builder caps the primary table width. Keep the bound explicit
             // so the fast loop can index the primary table without a bounds check.
-            let litlen_tablemask = bitmask(self.litlen_tablebits) & bitmask(LITLEN_TABLEBITS);
+            let litlen = self.one_shot_litlen::<COMPOUND>();
+            let primary_width = if COMPOUND {
+                WIDE_LITLEN_TABLEBITS
+            } else {
+                LITLEN_TABLEBITS
+            };
+            let litlen_tablemask = bitmask(self.litlen_tablebits) & bitmask(primary_width);
             let doubles = self.litlen_doubles;
             let in_fastloop_end = input.len().saturating_sub(FASTLOOP_MAX_BYTES_READ);
             let out_fastloop_end = out_limit.saturating_sub(FASTLOOP_MAX_BYTES_WRITTEN);
@@ -1505,9 +2137,29 @@ impl Decompressor {
             let mut block_done = false;
 
             if in_pos < in_fastloop_end && out_pos < out_fastloop_end {
+                let slice_cursor = COPY_16 && cfg!(target_arch = "x86_64");
+                let mut remaining = if slice_cursor { &input[in_pos..] } else { &[] };
+                macro_rules! refill_fast {
+                    () => {
+                        if slice_cursor {
+                            refill_bits_fast_slice(&mut bitbuf, &mut bitsleft, &mut remaining);
+                        } else {
+                            refill_bits_fast(&mut bitbuf, &mut bitsleft, input, &mut in_pos);
+                        }
+                    };
+                }
+                macro_rules! input_has_margin {
+                    () => {
+                        if slice_cursor {
+                            remaining.len() > FASTLOOP_MAX_BYTES_READ
+                        } else {
+                            in_pos < in_fastloop_end
+                        }
+                    };
+                }
                 // Initial refill and preload
-                refill_bits_fast(&mut bitbuf, &mut bitsleft, input, &mut in_pos);
-                let mut entry = table_lookup(&self.litlen_decode_table, bitbuf & litlen_tablemask);
+                refill_fast!();
+                let mut entry = table_lookup(litlen, bitbuf & litlen_tablemask);
 
                 'fastloop: loop {
                     // Consume entry bits
@@ -1519,7 +2171,7 @@ impl Decompressor {
                     if entry & HUFFDEC_LITERAL != 0 {
                         // 1st entry (the primary item)
                         let lits = entry;
-                        entry = table_lookup(&self.litlen_decode_table, bitbuf & litlen_tablemask);
+                        entry = table_lookup(litlen, bitbuf & litlen_tablemask);
                         saved_bitbuf = bitbuf;
                         bitbuf >>= (entry & 0xFF) as u64;
                         bitsleft -= entry & 0xFF;
@@ -1528,8 +2180,7 @@ impl Decompressor {
                         if entry & HUFFDEC_LITERAL != 0 {
                             // 2nd entry
                             let lits = entry;
-                            entry =
-                                table_lookup(&self.litlen_decode_table, bitbuf & litlen_tablemask);
+                            entry = table_lookup(litlen, bitbuf & litlen_tablemask);
                             saved_bitbuf = bitbuf;
                             bitbuf >>= (entry & 0xFF) as u64;
                             bitsleft -= entry & 0xFF;
@@ -1538,12 +2189,9 @@ impl Decompressor {
                             if entry & HUFFDEC_LITERAL != 0 {
                                 // 3rd entry (replaces primary for next iter)
                                 out_pos += put_lits(output, out_pos, entry, doubles);
-                                entry = table_lookup(
-                                    &self.litlen_decode_table,
-                                    bitbuf & litlen_tablemask,
-                                );
-                                refill_bits_fast(&mut bitbuf, &mut bitsleft, input, &mut in_pos);
-                                if in_pos < in_fastloop_end && out_pos < out_fastloop_end {
+                                entry = table_lookup(litlen, bitbuf & litlen_tablemask);
+                                refill_fast!();
+                                if input_has_margin!() && out_pos < out_fastloop_end {
                                     continue 'fastloop;
                                 }
                                 break 'fastloop;
@@ -1552,96 +2200,149 @@ impl Decompressor {
                         // Entry is now non-literal, fall through to handle it
                     }
 
-                    // --- Exceptional: subtable or end-of-block ---
-                    if entry & HUFFDEC_EXCEPTIONAL != 0 {
-                        if entry & HUFFDEC_END_OF_BLOCK != 0 {
-                            block_done = true;
-                            break 'fastloop;
-                        }
-                        // Subtable lookup
-                        entry = table_lookup(
-                            &self.litlen_decode_table,
-                            (entry >> 16) as u64 + extract_varbits(bitbuf, (entry >> 8) & 0x3F),
-                        );
-                        saved_bitbuf = bitbuf;
-                        bitbuf >>= (entry & 0xFF) as u64;
-                        bitsleft -= entry & 0xFF;
-
-                        if entry & HUFFDEC_LITERAL != 0 {
-                            // Literal from subtable (never a double)
-                            output[out_pos] = (entry >> 16) as u8;
-                            out_pos += 1;
-                            entry =
-                                table_lookup(&self.litlen_decode_table, bitbuf & litlen_tablemask);
-                            refill_bits_fast(&mut bitbuf, &mut bitsleft, input, &mut in_pos);
-                            if in_pos < in_fastloop_end && out_pos < out_fastloop_end {
-                                continue 'fastloop;
+                    let (length, offset) = 'match_fields: {
+                        // --- Exceptional: end-of-block, fused match, or subtable ---
+                        if entry & HUFFDEC_EXCEPTIONAL != 0 {
+                            if entry & HUFFDEC_END_OF_BLOCK != 0 {
+                                block_done = true;
+                                break 'fastloop;
                             }
-                            break 'fastloop;
+                            if FUSE_MAX_RUNS && entry & HUFFDEC_SUBTABLE_POINTER == 0 {
+                                break 'match_fields (DEFLATE_MAX_MATCH_LEN as usize, 1);
+                            }
+                            // Subtable lookup
+                            entry = table_lookup(
+                                litlen,
+                                (entry >> 16) as u64 + extract_varbits(bitbuf, (entry >> 8) & 0x3F),
+                            );
+                            saved_bitbuf = bitbuf;
+                            bitbuf >>= (entry & 0xFF) as u64;
+                            bitsleft -= entry & 0xFF;
+
+                            if entry & HUFFDEC_LITERAL != 0 {
+                                // Literal from subtable (never a double)
+                                output[out_pos] = (entry >> 16) as u8;
+                                out_pos += 1;
+                                entry = table_lookup(litlen, bitbuf & litlen_tablemask);
+                                refill_fast!();
+                                if input_has_margin!() && out_pos < out_fastloop_end {
+                                    continue 'fastloop;
+                                }
+                                break 'fastloop;
+                            }
+                            if entry & HUFFDEC_END_OF_BLOCK != 0 {
+                                block_done = true;
+                                break 'fastloop;
+                            }
+                            // Length from subtable, fall through
                         }
-                        if entry & HUFFDEC_END_OF_BLOCK != 0 {
-                            block_done = true;
-                            break 'fastloop;
+
+                        // --- Decode match length ---
+                        let (base, code_bits) = if COMPOUND {
+                            // A plain length leaves the scratch byte for the
+                            // match to overwrite. A pair advances past its literal.
+                            let has_literal = (entry >> 12) & 1;
+                            output[out_pos] = (entry >> 23) as u8;
+                            out_pos += has_literal as usize;
+                            (
+                                (entry >> 16) & (has_literal.wrapping_sub(1) | 0x7F),
+                                (entry >> 8) & 0xF,
+                            )
+                        } else {
+                            (entry >> 16, (entry >> 8) as u8 as u32)
+                        };
+                        let length = base as usize
+                            + (extract_varbits8(saved_bitbuf, entry) >> code_bits) as usize;
+
+                        // --- Decode match offset ---
+                        #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+                        let mut packed = read_offset(bitbuf & bitmask(offset_bits));
+                        #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+                        let mut oentry = packed as u32;
+                        #[cfg(not(all(feature = "avx512", target_arch = "x86_64")))]
+                        let mut oentry = table_lookup(offsets, bitbuf & bitmask(offset_bits));
+
+                        if oentry & HUFFDEC_EXCEPTIONAL != 0 {
+                            if bitsleft < 28 + self.litlen_tablebits {
+                                refill_fast!();
+                            }
+                            bitbuf >>= offset_bits as u64;
+                            bitsleft -= offset_bits;
+                            #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+                            {
+                                packed = read_offset(
+                                    (oentry >> 16) as u64
+                                        + extract_varbits(bitbuf, (oentry >> 8) & 0x3F),
+                                );
+                                oentry = packed as u32;
+                            }
+                            #[cfg(not(all(feature = "avx512", target_arch = "x86_64")))]
+                            {
+                                oentry = table_lookup(
+                                    offsets,
+                                    (oentry >> 16) as u64
+                                        + extract_varbits(bitbuf, (oentry >> 8) & 0x3F),
+                                );
+                            }
+                        } else {
+                            // Direct entries carry their total code and extra bits.
+                            let offset_bits = if COPY_16 && FUSE_MAX_RUNS {
+                                oentry & 0xFF
+                            } else {
+                                offset_bits + 13
+                            };
+                            if bitsleft < offset_bits + self.litlen_tablebits {
+                                refill_fast!();
+                            }
                         }
-                        // Length from subtable, fall through
-                    }
+                        let saved_bitbuf_off = bitbuf;
+                        bitbuf >>= (oentry & 0xFF) as u64;
+                        bitsleft -= oentry & 0xFF;
 
-                    // --- Decode match length ---
-                    let length = (entry >> 16) as usize
-                        + (extract_varbits8(saved_bitbuf, entry) >> ((entry >> 8) as u8 as u64))
-                            as usize;
-
-                    // --- Decode match offset ---
-                    let mut oentry = table_lookup(
-                        &self.offset_decode_table,
-                        bitbuf & bitmask(OFFSET_TABLEBITS),
-                    );
-
-                    // Conditional refill: after a multi-literal chain +
-                    // length decode, bitsleft may be too low to consume the
-                    // full offset entry (up to 28 bits) and still preload
-                    // the next litlen entry. Mirror libdeflate's conditional
-                    // REFILL_BITS_IN_FASTLOOP between offset preload and
-                    // offset consumption on 64-bit.
-                    if bitsleft < 28 + self.litlen_tablebits {
-                        refill_bits_fast(&mut bitbuf, &mut bitsleft, input, &mut in_pos);
-                    }
-
-                    if oentry & HUFFDEC_EXCEPTIONAL != 0 {
-                        bitbuf >>= OFFSET_TABLEBITS as u64;
-                        bitsleft -= OFFSET_TABLEBITS;
-                        oentry = table_lookup(
-                            &self.offset_decode_table,
-                            (oentry >> 16) as u64 + extract_varbits(bitbuf, (oentry >> 8) & 0x3F),
-                        );
-                    }
-                    let saved_bitbuf_off = bitbuf;
-                    bitbuf >>= (oentry & 0xFF) as u64;
-                    bitsleft -= oentry & 0xFF;
-
-                    let offset = (oentry >> 16) as usize
-                        + (extract_varbits8(saved_bitbuf_off, oentry)
-                            >> ((oentry >> 8) as u8 as u64)) as usize;
+                        #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+                        let offset = (oentry >> 16) as usize
+                            + offset_extra(saved_bitbuf_off, packed) as usize;
+                        #[cfg(not(all(feature = "avx512", target_arch = "x86_64")))]
+                        let offset = (oentry >> 16) as usize
+                            + (extract_varbits8(saved_bitbuf_off, oentry)
+                                >> ((oentry >> 8) as u8 as u64))
+                                as usize;
+                        (length, offset)
+                    };
 
                     if offset == 0 || offset > out_pos {
                         return Err(bad);
                     }
 
-                    // Refill BEFORE preload: after a multi-literal + match path,
-                    // bitsleft can be < litlen_tablebits, causing the preload to
-                    // read stale zero bits. Refilling first ensures enough valid
-                    // bits for the table lookup.
-                    refill_bits_fast(&mut bitbuf, &mut bitsleft, input, &mut in_pos);
-                    entry = table_lookup(&self.litlen_decode_table, bitbuf & litlen_tablemask);
+                    // The pre-offset refill reserved 28 offset bits and a
+                    // whole primary table lookup. Preload before refilling so
+                    // the lookup can overlap the input load.
+                    debug_assert!(bitsleft >= self.litlen_tablebits);
+                    entry = table_lookup(litlen, bitbuf & litlen_tablemask);
+                    refill_fast!();
 
                     // Copy match data
-                    fastloop_match_copy(output, out_pos, out_pos - offset, length, offset);
+                    if COPY_16 {
+                        fastloop_match_copy_16(output, out_pos, out_pos - offset, length, offset);
+                    } else {
+                        fastloop_match_copy::<true>(
+                            output,
+                            out_pos,
+                            out_pos - offset,
+                            length,
+                            offset,
+                        );
+                    }
                     out_pos += length;
 
-                    if in_pos >= in_fastloop_end || out_pos >= out_fastloop_end {
+                    if !input_has_margin!() || out_pos >= out_fastloop_end {
                         break 'fastloop;
                     }
                 }
+                if slice_cursor {
+                    in_pos = input.len() - remaining.len();
+                }
+                report.report_up_to(out_pos, &mut reported_out);
             }
 
             // --- Generic decode loop (handles remainder after fastloop) ---
@@ -1652,6 +2353,7 @@ impl Decompressor {
                 let mut next_stop_check = out_pos + DECOMPRESS_STOP_INTERVAL;
                 loop {
                     if out_pos >= next_stop_check {
+                        report.report_up_to(out_pos, &mut reported_out);
                         stop.check()?;
                         next_stop_check = out_pos + DECOMPRESS_STOP_INTERVAL;
                     }
@@ -1663,8 +2365,7 @@ impl Decompressor {
                         &mut overread_count,
                     )?;
 
-                    let mut entry =
-                        table_lookup(&self.litlen_decode_table, bitbuf & litlen_tablemask);
+                    let mut entry = table_lookup(litlen, bitbuf & litlen_tablemask);
                     let mut saved_bitbuf = bitbuf;
                     bitbuf >>= (entry & 0xFF) as u64;
                     bitsleft -= entry & 0xFF;
@@ -1675,7 +2376,7 @@ impl Decompressor {
                         == HUFFDEC_SUBTABLE_POINTER
                     {
                         entry = table_lookup(
-                            &self.litlen_decode_table,
+                            litlen,
                             (entry >> 16) as u64 + extract_varbits(bitbuf, (entry >> 8) & 0x3F),
                         );
                         saved_bitbuf = bitbuf;
@@ -1707,10 +2408,38 @@ impl Decompressor {
                         break;
                     }
 
+                    if FUSE_MAX_RUNS && entry & HUFFDEC_EXCEPTIONAL != 0 {
+                        let length = DEFLATE_MAX_MATCH_LEN as usize;
+                        if length > out_limit - out_pos {
+                            return Err(no_space);
+                        }
+                        if out_pos == 0 {
+                            return Err(bad);
+                        }
+                        let byte = output[out_pos - 1];
+                        output[out_pos..out_pos + length].fill(byte);
+                        out_pos += length;
+                        continue;
+                    }
+
                     // Length: base + extra bits
-                    let length = value as usize
-                        + (extract_varbits8(saved_bitbuf, entry) >> ((entry >> 8) as u8 as u64))
-                            as usize;
+                    let base = if COMPOUND && entry & HUFFDEC_LITERAL_LENGTH != 0 {
+                        if out_pos >= out_limit {
+                            return Err(no_space);
+                        }
+                        output[out_pos] = (entry >> 23) as u8;
+                        out_pos += 1;
+                        value & 0x7F
+                    } else {
+                        value
+                    };
+                    let code_bits = if COMPOUND {
+                        (entry >> 8) & 0xF
+                    } else {
+                        (entry >> 8) as u8 as u32
+                    };
+                    let length = base as usize
+                        + (extract_varbits8(saved_bitbuf, entry) >> code_bits) as usize;
 
                     if length > out_limit - out_pos {
                         return Err(no_space);
@@ -1719,15 +2448,12 @@ impl Decompressor {
                     // On 64-bit: CAN_CONSUME(48) is true, no refill needed here
 
                     // Decode offset
-                    let mut oentry = table_lookup(
-                        &self.offset_decode_table,
-                        bitbuf & bitmask(OFFSET_TABLEBITS),
-                    );
+                    let mut oentry = table_lookup(offsets, bitbuf & bitmask(offset_bits));
                     if oentry & HUFFDEC_EXCEPTIONAL != 0 {
-                        bitbuf >>= OFFSET_TABLEBITS as u64;
-                        bitsleft -= OFFSET_TABLEBITS;
+                        bitbuf >>= offset_bits as u64;
+                        bitsleft -= offset_bits;
                         oentry = table_lookup(
-                            &self.offset_decode_table,
+                            offsets,
                             (oentry >> 16) as u64 + extract_varbits(bitbuf, (oentry >> 8) & 0x3F),
                         );
                     }
@@ -1768,6 +2494,8 @@ impl Decompressor {
                 }
             }
 
+            report.report_up_to(out_pos, &mut reported_out);
+
             if is_final {
                 break;
             }
@@ -1781,6 +2509,7 @@ impl Decompressor {
 
         // Compute actual input consumed
         let actual_in = in_pos - ((final_bitsleft / 8) as usize - overread_count);
+        report.report_up_to(out_pos, &mut reported_out);
 
         Ok((actual_in, out_pos))
     }
@@ -1804,6 +2533,113 @@ mod tests {
             assert_eq!(loaded.offset_decode_table, built.offset_decode_table);
             assert_eq!(loaded.litlen_tablebits, built.litlen_tablebits);
         }
+    }
+
+    #[test]
+    fn maximum_run_entry_preserves_other_offsets() {
+        let mut lengths = [0; MAX_LENGTH_SYMBOL + 1];
+        lengths[usize::from(b'A')] = 1;
+        lengths[256] = 3;
+        lengths[257] = 3;
+        lengths[MAX_LENGTH_SYMBOL] = 2;
+        let mut litlen = [0; 8];
+        let mut offsets = [0; 2];
+        let mut sorted = [0; DEFLATE_MAX_NUM_SYMS];
+        assert!(build_decode_table(
+            &mut litlen,
+            &lengths,
+            lengths.len(),
+            &LITLEN_DECODE_RESULTS,
+            3,
+            15,
+            &mut sorted,
+            None,
+        ));
+        assert!(build_decode_table(
+            &mut offsets,
+            &[1, 1],
+            2,
+            &OFFSET_DECODE_RESULTS,
+            1,
+            15,
+            &mut sorted,
+            None,
+        ));
+
+        // Reversed length prefix 01 is followed by the one-bit offset.
+        let plain_length = litlen[0b001];
+        assert_eq!(plain_length, (DEFLATE_MAX_MATCH_LEN << 16) | (2 << 8) | 2);
+        add_maximum_runs(&mut litlen, &offsets, 3, 2, 1);
+        assert_eq!(litlen[0b001], HUFFDEC_EXCEPTIONAL | 3);
+        assert_eq!(litlen[0b101], plain_length);
+    }
+
+    #[test]
+    fn paired_length_keeps_the_literal_and_consumed_codes() {
+        let mut lens = [0; 260];
+        lens[usize::from(b'A')] = 1;
+        lens[256] = 3;
+        lens[257] = 2;
+        lens[258] = 4;
+        lens[259] = 4;
+        let mut table = [0; 16];
+        let mut sorted = [0; DEFLATE_MAX_NUM_SYMS];
+        let mut table_bits = 0;
+        let mut doubles = false;
+        assert!(build_litlen_decode_table_with_pairs::<true>(
+            &mut table,
+            &lens,
+            lens.len(),
+            &LITLEN_DECODE_RESULTS,
+            4,
+            15,
+            &mut sorted,
+            &mut table_bits,
+            &mut doubles,
+        ));
+        assert_eq!(table_bits, 4);
+        assert!(doubles);
+
+        // A has reversed code 0, and length 257 has reversed code 01.
+        let entry = HUFFDEC_LITERAL_LENGTH | (u32::from(b'A') << 23) | (3 << 16) | (3 << 8) | 3;
+        assert_eq!(table[0b0010], entry);
+        assert_eq!(table[0b1010], entry);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn wide_decode_loads_a_reused_fixed_table() {
+        let fixed = b"\xcb\x48\xcd\xc9\xc9\x07\x00";
+        let mut decoder = Decompressor::new();
+        let mut output = [0; 5];
+        assert_eq!(
+            decoder
+                .deflate_decompress_core_impl::<false, false, false>(
+                    fixed,
+                    &mut output,
+                    &enough::Unstoppable,
+                    DecodeReport::none(),
+                )
+                .unwrap(),
+            (fixed.len(), output.len())
+        );
+        assert_eq!(&output, b"hello");
+        assert!(decoder.wide_litlen.is_none());
+
+        output.fill(0);
+        assert_eq!(
+            decoder
+                .deflate_decompress_core_impl::<true, false, false>(
+                    fixed,
+                    &mut output,
+                    &enough::Unstoppable,
+                    DecodeReport::none(),
+                )
+                .unwrap(),
+            (fixed.len(), output.len())
+        );
+        assert_eq!(&output, b"hello");
+        assert!(decoder.wide_litlen.is_some());
     }
 
     #[test]
@@ -3385,6 +4221,14 @@ mod compress_roundtrip_tests {
     }
 }
 
+// Large inputs use one chunk width for short matches at all distances.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const ONESHOT_COPY_16_MIN_INPUT: usize = if cfg!(target_arch = "aarch64") {
+    30 * 1024 * 1024
+} else {
+    24 * 1024 * 1024
+};
+
 /// Compressed input below which the one-shot decoder skips its x86-64-v4
 /// build (see `deflate_decompress_core`).
 #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
@@ -3397,16 +4241,41 @@ mod oneshot_v4 {
     use archmage::prelude::*;
 
     #[arcane]
+    #[cold]
+    pub(super) fn core_v4_copy_16(
+        _token: X64V4Token,
+        d: &mut Decompressor,
+        input: &[u8],
+        output: &mut [u8],
+        ctl: DecodeControl<'_>,
+    ) -> Result<(usize, usize), DecompressionError> {
+        d.deflate_decompress_core_with_offset::<true, true, true>(
+            input,
+            output,
+            &ctl.stop,
+            ctl.report,
+            |word, packed| core::arch::x86_64::_bextr2_u64(word, packed >> 32),
+        )
+    }
+
+    #[arcane]
     pub(super) fn core_v4(
         _token: X64V4Token,
         d: &mut Decompressor,
         input: &[u8],
         output: &mut [u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: DecodeControl<'_>,
     ) -> Result<(usize, usize), DecompressionError> {
-        match stop {
-            Some(stop) => d.deflate_decompress_core_impl(input, output, &stop),
-            None => d.deflate_decompress_core_impl(input, output, &enough::Unstoppable),
+        match ctl.stop {
+            Some(stop) => d.deflate_decompress_core_impl::<true, true, false>(
+                input, output, &stop, ctl.report,
+            ),
+            None => d.deflate_decompress_core_impl::<true, true, false>(
+                input,
+                output,
+                &enough::Unstoppable,
+                ctl.report,
+            ),
         }
     }
 }

@@ -1,8 +1,7 @@
 /// Compression ratio + speed benchmark across all effort levels 0-30.
 ///
 /// Usage:
-///   cargo run --release --example ratio_bench              # safe mode
-///   cargo run --release --features unchecked --example ratio_bench  # unchecked mode
+///   cargo run --release --example ratio_bench
 ///   cargo run --release --example ratio_bench -- /path/to/file      # custom input
 use std::time::Instant;
 
@@ -119,10 +118,8 @@ fn main() {
         make_photo_bitmap(1024, 1024)
     };
 
-    let unchecked = cfg!(feature = "unchecked");
-    let mode = if unchecked { "unchecked" } else { "safe" };
     let size_mib = data.len() as f64 / 1_048_576.0;
-    println!("\nMode: {mode} | Input: {size_mib:.2} MiB\n");
+    println!("\nInput: {size_mib:.2} MiB\n");
 
     println!(
         "{:<14} {:>7}  {:>14}  {:>10}  {:>8}  {:>10}",

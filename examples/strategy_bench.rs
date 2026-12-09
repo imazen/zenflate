@@ -4,8 +4,7 @@
 /// miniz_oxide (1-9), and fdeflate (single level, PNG-optimized).
 ///
 /// Usage:
-///   cargo run --release --features unchecked --example strategy_bench
-///   cargo run --release --example strategy_bench              # safe mode
+///   cargo run --release --example strategy_bench
 use std::time::Instant;
 
 // ---------------------------------------------------------------------------
@@ -322,10 +321,7 @@ fn run_suite(name: &str, data: &[u8]) {
 }
 
 fn main() {
-    let unchecked = cfg!(feature = "unchecked");
-    let mode = if unchecked { "unchecked" } else { "safe" };
-    println!("zenflate strategy benchmark");
-    println!("Mode: {mode}\n");
+    println!("zenflate strategy benchmark\n");
 
     let screenshot = make_screenshot(2560, 1440);
     run_suite("Screenshot 2560x1440 RGBA", &screenshot);

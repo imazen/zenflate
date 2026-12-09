@@ -58,6 +58,13 @@ impl core::error::Error for ScanError {
     }
 }
 
+impl enough::AsStopReason for ScanError {
+    #[inline]
+    fn as_stop_reason(&self) -> Option<enough::StopReason> {
+        self.error.as_stop_reason()
+    }
+}
+
 /// Walk a raw DEFLATE stream without writing output: matches are counted, not copied,
 /// so there is no output buffer and no window, and the work is linear in the input.
 ///
@@ -99,12 +106,63 @@ pub fn deflate_scan(
     let mut fail_at = (input.len(), 0);
     let mut d = Decompressor::new();
     let stop = (&stop as &dyn enough::Stop).live();
-    match scan_core(&mut d, input, stop_at, &mut fail_at, stop) {
+    match scan_core(
+        &mut d,
+        input,
+        stop_at,
+        &mut fail_at,
+        stop,
+        super::DecodeReport::none(),
+    ) {
         Ok((input_consumed, output_len, stopped)) => Ok(ScanOutcome {
             input_consumed,
             output_len,
             stopped,
         }),
+        Err(error) => Err(ScanError {
+            error,
+            input_pos: fail_at.0,
+            output_len: fail_at.1,
+        }),
+    }
+}
+
+/// [`deflate_scan`] with cooperative cancellation and counted output-byte
+/// progress reported through a [`how_far::Pulse`].
+///
+/// Advances by counted output bytes at block boundaries and every 16 KiB inside
+/// compressed blocks, and sets [`how_far::Total::Exact`] to the final counted
+/// output length on `Ok`.
+#[cfg(feature = "alloc")]
+pub fn deflate_scan_with_pulse(
+    input: &[u8],
+    stop_at: Option<usize>,
+    pulse: &dyn how_far::Pulse,
+) -> Result<ScanOutcome, ScanError> {
+    let ctl = super::DecodeControl::from_pulse(pulse);
+    if let Some(limit) = stop_at {
+        ctl.set_estimated_total(limit);
+    }
+    let stop_at = stop_at.unwrap_or(usize::MAX);
+    if stop_at == 0 {
+        ctl.set_exact_total(0);
+        return Ok(ScanOutcome {
+            input_consumed: 0,
+            output_len: 0,
+            stopped: true,
+        });
+    }
+    let mut fail_at = (input.len(), 0);
+    let mut d = Decompressor::new();
+    match scan_core(&mut d, input, stop_at, &mut fail_at, ctl.stop, ctl.report) {
+        Ok((input_consumed, output_len, stopped)) => {
+            ctl.set_exact_total(output_len);
+            Ok(ScanOutcome {
+                input_consumed,
+                output_len,
+                stopped,
+            })
+        }
         Err(error) => Err(ScanError {
             error,
             input_pos: fail_at.0,
@@ -121,6 +179,31 @@ pub fn zlib_scan(
     stop_at: Option<usize>,
     stop: impl enough::Stop,
 ) -> Result<ScanOutcome, ScanError> {
+    let stop = (&stop as &dyn enough::Stop).live();
+    zlib_scan_inner(input, stop_at, super::DecodeControl::from_stop(stop))
+}
+
+/// [`zlib_scan`] with cooperative cancellation and counted output-byte
+/// progress reported through a [`how_far::Pulse`].
+///
+/// See [`deflate_scan_with_pulse`].
+#[cfg(feature = "alloc")]
+pub fn zlib_scan_with_pulse(
+    input: &[u8],
+    stop_at: Option<usize>,
+    pulse: &dyn how_far::Pulse,
+) -> Result<ScanOutcome, ScanError> {
+    let ctl = super::DecodeControl::from_pulse(pulse);
+    let outcome = zlib_scan_inner(input, stop_at, ctl)?;
+    ctl.set_exact_total(outcome.output_len);
+    Ok(outcome)
+}
+
+fn zlib_scan_inner(
+    input: &[u8],
+    stop_at: Option<usize>,
+    ctl: super::DecodeControl<'_>,
+) -> Result<ScanOutcome, ScanError> {
     let bad = |input_pos| ScanError {
         error: DecompressionError::InvalidHeader,
         input_pos,
@@ -134,11 +217,41 @@ pub fn zlib_scan(
     {
         return Err(bad(2));
     }
-    let shift = |mut e: ScanError| {
-        e.input_pos += 2;
-        e
+    if let Some(limit) = stop_at {
+        ctl.set_estimated_total(limit);
+    }
+    let stop_at_val = stop_at.unwrap_or(usize::MAX);
+    let mut r = if stop_at_val == 0 {
+        ScanOutcome {
+            input_consumed: 0,
+            output_len: 0,
+            stopped: true,
+        }
+    } else {
+        let mut fail_at = (input.len() - 2, 0);
+        let mut d = Decompressor::new();
+        match scan_core(
+            &mut d,
+            &input[2..],
+            stop_at_val,
+            &mut fail_at,
+            ctl.stop,
+            ctl.report,
+        ) {
+            Ok((input_consumed, output_len, stopped)) => ScanOutcome {
+                input_consumed,
+                output_len,
+                stopped,
+            },
+            Err(error) => {
+                return Err(ScanError {
+                    error,
+                    input_pos: fail_at.0 + 2,
+                    output_len: fail_at.1,
+                });
+            }
+        }
     };
-    let mut r = deflate_scan(&input[2..], stop_at, stop).map_err(shift)?;
     r.input_consumed += 2;
     if !r.stopped {
         if input.len() - r.input_consumed < ZLIB_FOOTER_SIZE {
@@ -163,9 +276,11 @@ fn scan_core(
     stop_at: usize,
     fail_at: &mut (usize, usize),
     stop: Option<&dyn enough::Stop>,
+    report: super::DecodeReport<'_>,
 ) -> Result<(usize, usize, bool), DecompressionError> {
     let mut in_pos: usize = 0;
     let mut out_pos: usize = 0;
+    let mut reported_out: usize = 0;
     let mut bitbuf: u64 = 0;
     let mut bitsleft: u32 = 0;
     let mut overread_count: usize = 0;
@@ -199,6 +314,7 @@ fn scan_core(
             if overread_count > held {
                 fail!();
             }
+            report.report_up_to(out_pos, &mut reported_out);
             return Ok((in_pos + overread_count - held, out_pos, true));
         }};
     }
@@ -333,6 +449,7 @@ fn scan_core(
             }
             let avail = input.len() - in_pos;
             if len >= stop_at - out_pos && stop_at - out_pos <= avail {
+                report.report_up_to(stop_at, &mut reported_out);
                 return Ok((in_pos + (stop_at - out_pos), stop_at, true));
             }
             if len > avail {
@@ -343,6 +460,7 @@ fn scan_core(
             }
             in_pos += len;
             out_pos += len;
+            report.report_up_to(out_pos, &mut reported_out);
             if is_final {
                 break;
             }
@@ -366,6 +484,7 @@ fn scan_core(
         let mut next_stop_check = out_pos.saturating_add(STOP_INTERVAL);
         loop {
             if out_pos >= next_stop_check {
+                report.report_up_to(out_pos, &mut reported_out);
                 stop.check().map_err(|reason| {
                     *fail_at = (in_pos, out_pos);
                     DecompressionError::from(reason)
@@ -430,6 +549,7 @@ fn scan_core(
                 stopped!();
             }
         }
+        report.report_up_to(out_pos, &mut reported_out);
         if is_final {
             break;
         }
@@ -439,5 +559,6 @@ fn scan_core(
     if overread_count > held {
         fail!();
     }
+    report.report_up_to(out_pos, &mut reported_out);
     Ok((in_pos + overread_count - held, out_pos, false))
 }

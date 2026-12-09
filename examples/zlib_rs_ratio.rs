@@ -12,7 +12,6 @@
 //! 9, so zenflate L10/L12 are compared against zlib-rs's max effort (9).
 //!
 //! Run: `cargo run --release --example zlib_rs_ratio`
-//!      (add `--features unchecked` to exercise zenflate's bounds-check-free hot path)
 
 use std::time::Instant;
 
@@ -212,12 +211,7 @@ fn bench(name: &str, data: &[u8], levels: &[u32]) {
 }
 
 fn main() {
-    let unchecked = cfg!(feature = "unchecked");
-    println!(
-        "zenflate {} vs zlib-rs 0.6  |  zenflate unchecked feature: {}",
-        env!("CARGO_PKG_VERSION"),
-        if unchecked { "ON" } else { "off" },
-    );
+    println!("zenflate {} vs zlib-rs 0.6", env!("CARGO_PKG_VERSION"));
     println!(
         "zf = zenflate, zl = zlib-rs. c = compress, d = decompress. zlib format, levels 1:1 (zlib-rs clamps to 9)."
     );

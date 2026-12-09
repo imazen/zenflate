@@ -5,9 +5,9 @@
 // flags any monotonicity violations.
 //
 // Usage:
-//   cargo run --release --features unchecked --example monotonicity_bench
-//   cargo run --release --features unchecked --example monotonicity_bench -- --quick
-//   cargo run --release --features unchecked --example monotonicity_bench -- --tsv > data.tsv
+//   cargo run --release --example monotonicity_bench
+//   cargo run --release --example monotonicity_bench -- --quick
+//   cargo run --release --example monotonicity_bench -- --tsv > data.tsv
 //
 // The --quick flag tests only efforts 0,1,3,5,7,8,9,10,12,15,20,24,30 (preset boundaries).
 // The --tsv flag outputs machine-readable TSV with timing data for charting.

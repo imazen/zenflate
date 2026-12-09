@@ -748,9 +748,15 @@ pub struct Crc32Hasher {
 }
 
 impl Crc32Hasher {
+    /// Standard initial CRC-32 seed value (`0`).
+    pub const INITIAL: u32 = 0;
+
     /// Create a new hasher with initial CRC of 0.
     pub fn new() -> Self {
-        Self { crc: 0, amount: 0 }
+        Self {
+            crc: Self::INITIAL,
+            amount: 0,
+        }
     }
 
     /// Create a hasher seeded with a pre-existing CRC value.

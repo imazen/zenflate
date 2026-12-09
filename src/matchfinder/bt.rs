@@ -14,10 +14,10 @@
 #[cfg(not(feature = "std"))]
 use alloc::boxed::Box;
 
-#[cfg(not(feature = "unchecked"))]
 use super::lz_extend;
 use super::{
-    MATCHFINDER_INITVAL, MATCHFINDER_WINDOW_SIZE, lz_hash, matchfinder_init, matchfinder_rebase,
+    MATCHFINDER_INITVAL, MATCHFINDER_WINDOW_SIZE, boxed_array, lz_hash, matchfinder_init,
+    matchfinder_rebase,
 };
 
 /// Hash order for length 3 matches.
@@ -39,11 +39,16 @@ const BT_HASH4_SIZE: usize = 1 << BT_MATCHFINDER_HASH4_ORDER;
 pub(crate) const BT_MATCHFINDER_REQUIRED_NBYTES: u32 = 5;
 
 /// Window mask for child table indexing.
-const WINDOW_MASK: usize = MATCHFINDER_WINDOW_SIZE as usize - 1;
+const WINDOW_SIZE: usize = MATCHFINDER_WINDOW_SIZE as usize;
+const WINDOW_MASK: usize = WINDOW_SIZE - 1;
+// Round the lookahead to a power of two for bounded byte indexes.
+const INPUT_LOOKAHEAD: usize = 512;
+const _: () = assert!((crate::constants::DEFLATE_MAX_MATCH_LEN as usize) < INPUT_LOOKAHEAD);
+const INPUT_WINDOW_SIZE: usize = 2 * WINDOW_SIZE + INPUT_LOOKAHEAD;
 
 // Fixed-size boxed arrays: with masked indices the lookups need no bounds
-// checks. The `unchecked` feature controls access patterns, not storage.
-type BtHash3Tab = Box<[i16; BT_HASH3_SIZE * BT_MATCHFINDER_HASH3_WAYS]>;
+// checks.
+type BtHash3Tab = Box<[[i16; BT_MATCHFINDER_HASH3_WAYS]; BT_HASH3_SIZE]>;
 type BtHash4Tab = Box<[i16; BT_HASH4_SIZE]>;
 type BtChildTab = Box<[i16; 2 * MATCHFINDER_WINDOW_SIZE as usize]>;
 
@@ -72,37 +77,71 @@ pub(crate) struct LzMatch {
 ///
 #[derive(Clone)]
 pub(crate) struct BtMatchfinder {
-    /// Hash table for length 3 matches (2-way). Flat: [BT_HASH3_SIZE * 2].
+    /// Hash table for length 3 matches (2-way). Each bucket holds the two latest positions.
     hash3_tab: BtHash3Tab,
     /// Hash table containing roots of binary trees for length 4+ matches.
     hash4_tab: BtHash4Tab,
     /// Child node references: left child at [2*(pos & WINDOW_MASK)],
     /// right child at [2*(pos & WINDOW_MASK) + 1].
     child_tab: BtChildTab,
+    /// The preceding window and the current window, followed by lookahead.
+    input_window: Box<[u8; INPUT_WINDOW_SIZE]>,
+    /// Prefix and 4-byte hash bucket preloaded for the next position.
+    next_word: u32,
+    next_hash4: usize,
+    next_root: i16,
 }
 
 impl BtMatchfinder {
     pub fn new() -> Self {
         Self {
-            hash3_tab: boxed_table(),
+            hash3_tab: boxed_array([MATCHFINDER_INITVAL; BT_MATCHFINDER_HASH3_WAYS]),
             hash4_tab: boxed_table(),
             child_tab: boxed_table(),
+            input_window: boxed_array(0),
+            next_word: 0,
+            next_hash4: 0,
+            next_root: MATCHFINDER_INITVAL,
         }
     }
 
     /// Initialize (reset) the matchfinder for a new input buffer.
     /// Only hash tables are reset; child_tab entries are written before read.
-    pub fn init(&mut self) {
-        matchfinder_init(&mut self.hash3_tab[..]);
+    pub fn init(&mut self, input: &[u8]) {
+        self.copy_window(input, 0);
+        matchfinder_init(self.hash3_tab.as_flattened_mut());
         matchfinder_init(&mut self.hash4_tab[..]);
+        // The first position of a new input uses the zero hash.
+        self.next_word = 0;
+        self.next_hash4 = 0;
+        self.next_root = MATCHFINDER_INITVAL;
     }
 
     /// Slide the window by MATCHFINDER_WINDOW_SIZE.
-    /// Rebases all tables including child_tab.
-    pub fn slide_window(&mut self) {
-        matchfinder_rebase(&mut self.hash3_tab[..]);
+    /// Rebase the match positions and copy the bytes for the new window.
+    pub fn slide_window(&mut self, input: &[u8], base: usize) {
+        self.copy_window(input, base);
+        matchfinder_rebase(self.hash3_tab.as_flattened_mut());
         matchfinder_rebase(&mut self.hash4_tab[..]);
         matchfinder_rebase(&mut self.child_tab[..]);
+        // The cached root represents an entry in the rebased hash table.
+        self.next_root = self.next_root.saturating_add(i16::MIN);
+    }
+
+    fn copy_window(&mut self, input: &[u8], base: usize) {
+        let start = base.saturating_sub(WINDOW_SIZE);
+        let window_start = WINDOW_SIZE.saturating_sub(base);
+        let len = (input.len() - start).min(INPUT_WINDOW_SIZE - window_start);
+        // The caller bounds match lengths and hash lookahead by the real
+        // input end. The unused space before and after this copy is unread.
+        self.input_window[window_start..window_start + len]
+            .copy_from_slice(&input[start..start + len]);
+    }
+
+    #[inline(always)]
+    fn input_index(pos: i32) -> usize {
+        // Negative positions refer to bytes in the preceding window.
+        (pos as u16).wrapping_add(WINDOW_SIZE as u16) as usize
     }
 
     #[inline(always)]
@@ -117,60 +156,32 @@ impl BtMatchfinder {
 
     /// Get matches at the current position.
     ///
-    /// `input` is the full input buffer.
-    /// `in_base_offset` is the absolute offset of the window base in input.
     /// `cur_pos` is the position relative to the window base.
     /// `max_len` must be >= BT_MATCHFINDER_REQUIRED_NBYTES.
     /// `nice_len` is the "nice" length: stop if we find a match this long.
     ///
     /// Returns the number of matches written to `matches`.
     /// Matches are sorted by strictly increasing length.
-    #[cfg_attr(feature = "unchecked", allow(dead_code))]
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
     pub fn get_matches(
         &mut self,
-        input: &[u8],
-        in_base_offset: usize,
         cur_pos: i32,
         max_len: u32,
         nice_len: u32,
         max_search_depth: u32,
-        next_hashes: &mut [u32; 2],
         matches: &mut [LzMatch],
     ) -> usize {
-        self.advance_one_byte::<true>(
-            input,
-            in_base_offset,
-            cur_pos,
-            max_len,
-            nice_len,
-            max_search_depth,
-            next_hashes,
-            matches,
-        )
+        self.advance_one_byte::<true>(cur_pos, max_len, nice_len, max_search_depth, matches)
     }
 
     /// Skip one byte: maintain the tree structure without recording matches.
-    #[cfg_attr(feature = "unchecked", allow(dead_code))]
     #[inline(always)]
-    pub fn skip_byte(
-        &mut self,
-        input: &[u8],
-        in_base_offset: usize,
-        cur_pos: i32,
-        nice_len: u32,
-        max_search_depth: u32,
-        next_hashes: &mut [u32; 2],
-    ) {
+    pub fn skip_byte(&mut self, cur_pos: i32, nice_len: u32, max_search_depth: u32) {
         self.advance_one_byte::<false>(
-            input,
-            in_base_offset,
             cur_pos,
             nice_len, // max_len = nice_len for skip (matches C behavior)
             nice_len,
             max_search_depth,
-            next_hashes,
             &mut [],
         );
     }
@@ -179,54 +190,46 @@ impl BtMatchfinder {
     ///
     /// When RECORD_MATCHES=true, finds all matches and writes them to `matches`.
     /// When RECORD_MATCHES=false, only maintains tree structure (skip).
-    #[cfg_attr(feature = "unchecked", allow(dead_code))]
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
     fn advance_one_byte<const RECORD_MATCHES: bool>(
         &mut self,
-        input: &[u8],
-        in_base_offset: usize,
         cur_pos: i32,
         max_len: u32,
         nice_len: u32,
         max_search_depth: u32,
-        next_hashes: &mut [u32; 2],
         matches: &mut [LzMatch],
     ) -> usize {
-        #[cfg(not(feature = "unchecked"))]
-        use crate::fast_bytes::get_byte;
-        use crate::fast_bytes::{load_u32_le, prefetch};
+        use crate::fast_bytes::load_u32_le;
 
-        let in_next = (in_base_offset as isize + cur_pos as isize) as usize;
+        let input = self.input_window.as_ref();
+        let in_next = Self::input_index(cur_pos);
+        let max_len = max_len.min(crate::constants::DEFLATE_MAX_MATCH_LEN);
         let mut depth_remaining = max_search_depth;
         let cutoff = cur_pos - MATCHFINDER_WINDOW_SIZE as i32;
         let mut match_count = 0usize;
         let mut best_len = 3u32;
 
-        // Precompute next position's hashes
-        let next_hashseq = load_u32_le(input, in_next + 1);
-        // Masked so the table lookups need no bounds checks.
-        let hash3 = next_hashes[0] as usize & (BT_HASH3_SIZE - 1);
-        let hash4 = next_hashes[1] as usize & (BT_HASH4_SIZE - 1);
-        next_hashes[0] = lz_hash(next_hashseq & 0xFFFFFF, BT_MATCHFINDER_HASH3_ORDER);
-        next_hashes[1] = lz_hash(next_hashseq, BT_MATCHFINDER_HASH4_ORDER);
-        prefetch(
-            &self.hash3_tab
-                [(next_hashes[0] as usize & (BT_HASH3_SIZE - 1)) * BT_MATCHFINDER_HASH3_WAYS],
-        );
-        prefetch(&self.hash4_tab[next_hashes[1] as usize & (BT_HASH4_SIZE - 1)]);
+        let seq3 = self.next_word & 0xFFFFFF;
+        let hash3 = lz_hash(seq3, BT_MATCHFINDER_HASH3_ORDER) as usize;
+        let bucket = &mut self.hash3_tab[hash3];
+        let [near, far] = *bucket;
+        *bucket = [cur_pos as i16, near];
+        let mut cur_node = i32::from(self.next_root);
+        // Insert before reading the next root because adjacent prefixes
+        // can hash to the same bucket.
+        self.hash4_tab[self.next_hash4] = cur_pos as i16;
 
-        // Hash3: 2-way check for length 3 matches
-        let h3 = hash3 * BT_MATCHFINDER_HASH3_WAYS;
-        let cur_node_0 = self.hash3_tab[h3] as i32;
-        self.hash3_tab[h3] = cur_pos as i16;
-        let cur_node_1 = self.hash3_tab[h3 + 1] as i32;
-        self.hash3_tab[h3 + 1] = cur_node_0 as i16;
+        let next_word = load_u32_le(input, in_next + 1);
+        let next_hash4 = lz_hash(next_word, BT_MATCHFINDER_HASH4_ORDER) as usize;
+        self.next_word = next_word;
+        self.next_hash4 = next_hash4;
+        self.next_root = self.hash4_tab[next_hash4];
+
+        let cur_node_0 = i32::from(near);
+        let cur_node_1 = i32::from(far);
 
         if RECORD_MATCHES && cur_node_0 > cutoff {
-            // Load 4 bytes and mask to 3 — matches C pattern and requires only one load
-            let seq3 = load_u32_le(input, in_next) & 0xFFFFFF;
-            let match0_pos = (in_base_offset as isize + cur_node_0 as isize) as usize;
+            let match0_pos = Self::input_index(cur_node_0);
             if seq3 == load_u32_le(input, match0_pos) & 0xFFFFFF {
                 matches[match_count] = LzMatch {
                     length: 3,
@@ -234,7 +237,7 @@ impl BtMatchfinder {
                 };
                 match_count += 1;
             } else if cur_node_1 > cutoff {
-                let match1_pos = (in_base_offset as isize + cur_node_1 as isize) as usize;
+                let match1_pos = Self::input_index(cur_node_1);
                 if seq3 == load_u32_le(input, match1_pos) & 0xFFFFFF {
                     matches[match_count] = LzMatch {
                         length: 3,
@@ -244,10 +247,6 @@ impl BtMatchfinder {
                 }
             }
         }
-
-        // Hash4: binary tree for length 4+ matches
-        let mut cur_node = self.hash4_tab[hash4] as i32;
-        self.hash4_tab[hash4] = cur_pos as i16;
 
         let mut pending_lt_idx = Self::left_child_idx(cur_pos);
         let mut pending_gt_idx = Self::right_child_idx(cur_pos);
@@ -262,91 +261,16 @@ impl BtMatchfinder {
         let mut best_gt_len = 0u32;
         let mut len = 0u32;
 
-        // Raw-pointer inner loop: eliminates fat-pointer register pressure.
-        // input (&[u8] = 2 regs) → input_ptr (*const u8 = 1 reg), freeing
-        // a register in this spill-heavy loop (~16 live values, 14 GPRs).
-        #[cfg(feature = "unchecked")]
-        {
-            use super::raw::lz_extend_raw;
-
-            let input_ptr = input.as_ptr();
-            let child_ptr = self.child_tab.as_mut_ptr();
-
-            // SAFETY: All offsets are bounded by in_end <= input.len() (checked
-            // by callers) and child_tab indices are masked to WINDOW_MASK.
-            unsafe {
-                loop {
-                    let match_pos = (in_base_offset as isize + cur_node as isize) as usize;
-
-                    if *input_ptr.add(match_pos + len as usize)
-                        == *input_ptr.add(in_next + len as usize)
-                    {
-                        len = lz_extend_raw(
-                            input_ptr.add(in_next),
-                            input_ptr.add(match_pos),
-                            len + 1,
-                            max_len,
-                        );
-                        if !RECORD_MATCHES || len > best_len {
-                            if RECORD_MATCHES {
-                                best_len = len;
-                                matches[match_count] = LzMatch {
-                                    length: len as u16,
-                                    offset: (in_next - match_pos) as u16,
-                                };
-                                match_count += 1;
-                            }
-                            if len >= nice_len {
-                                *child_ptr.add(pending_lt_idx) =
-                                    *child_ptr.add(Self::left_child_idx(cur_node));
-                                *child_ptr.add(pending_gt_idx) =
-                                    *child_ptr.add(Self::right_child_idx(cur_node));
-                                return match_count;
-                            }
-                        }
-                    }
-
-                    if *input_ptr.add(match_pos + len as usize)
-                        < *input_ptr.add(in_next + len as usize)
-                    {
-                        *child_ptr.add(pending_lt_idx) = cur_node as i16;
-                        pending_lt_idx = Self::right_child_idx(cur_node);
-                        cur_node = *child_ptr.add(pending_lt_idx) as i32;
-                        best_lt_len = len;
-                        if best_gt_len < len {
-                            len = best_gt_len;
-                        }
-                    } else {
-                        *child_ptr.add(pending_gt_idx) = cur_node as i16;
-                        pending_gt_idx = Self::left_child_idx(cur_node);
-                        cur_node = *child_ptr.add(pending_gt_idx) as i32;
-                        best_gt_len = len;
-                        if best_lt_len < len {
-                            len = best_lt_len;
-                        }
-                    }
-
-                    depth_remaining -= 1;
-                    if cur_node <= cutoff || depth_remaining == 0 {
-                        *child_ptr.add(pending_lt_idx) = MATCHFINDER_INITVAL;
-                        *child_ptr.add(pending_gt_idx) = MATCHFINDER_INITVAL;
-                        return match_count;
-                    }
-                }
-            }
-        }
-
-        // Candidates lie before in_next, so each has max_len bytes after it;
-        // one bounds check per candidate instead of one per byte compared.
-        #[cfg(not(feature = "unchecked"))]
-        let cur = &input[in_next..in_next + max_len as usize];
-        #[cfg(not(feature = "unchecked"))]
+        // A 16-bit position leaves room for the fixed lookahead view.
+        let cur = input[in_next..].first_chunk::<INPUT_LOOKAHEAD>().unwrap();
         loop {
-            let match_pos = (in_base_offset as isize + cur_node as isize) as usize;
-            let cand = &input[match_pos..match_pos + max_len as usize];
+            let match_pos = Self::input_index(cur_node);
+            let cand = input[match_pos..].first_chunk::<INPUT_LOOKAHEAD>().unwrap();
 
-            if get_byte(cand, len as usize) == get_byte(cur, len as usize) {
-                len = lz_extend(cur, cand, len + 1, max_len);
+            if cand[len as usize & (INPUT_LOOKAHEAD - 1)]
+                == cur[len as usize & (INPUT_LOOKAHEAD - 1)]
+            {
+                len = extend_match(cur, cand, len + 1, max_len);
                 if !RECORD_MATCHES || len > best_len {
                     if RECORD_MATCHES {
                         best_len = len;
@@ -366,7 +290,9 @@ impl BtMatchfinder {
                 }
             }
 
-            if get_byte(cand, len as usize) < get_byte(cur, len as usize) {
+            if cand[len as usize & (INPUT_LOOKAHEAD - 1)]
+                < cur[len as usize & (INPUT_LOOKAHEAD - 1)]
+            {
                 self.child_tab[pending_lt_idx] = cur_node as i16;
                 pending_lt_idx = Self::right_child_idx(cur_node);
                 cur_node = self.child_tab[pending_lt_idx] as i32;
@@ -392,220 +318,27 @@ impl BtMatchfinder {
             }
         }
     }
+}
 
-    /// Raw-pointer get_matches: eliminates fat-pointer register pressure.
-    ///
-    /// Takes `*const u8` instead of `&[u8]` and `*mut LzMatch` instead of
-    /// `&mut [LzMatch]`, freeing 2 registers in the caller's inlined hot loop.
-    ///
-    /// # Safety
-    ///
-    /// `input_ptr` must be valid for reads of at least `in_base_offset + cur_pos + max_len` bytes.
-    /// `matches_ptr` must be valid for writes of at least `MAX_MATCHES_PER_POS` entries.
-    #[cfg(feature = "unchecked")]
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn get_matches_raw(
-        &mut self,
-        input_ptr: *const u8,
-        in_base_offset: usize,
-        cur_pos: i32,
-        max_len: u32,
-        nice_len: u32,
-        max_search_depth: u32,
-        next_hashes: &mut [u32; 2],
-        matches_ptr: *mut LzMatch,
-    ) -> usize {
-        unsafe {
-            self.advance_one_byte_raw::<true>(
-                input_ptr,
-                in_base_offset,
-                cur_pos,
-                max_len,
-                nice_len,
-                max_search_depth,
-                next_hashes,
-                matches_ptr,
-            )
+/// Extend the known-equal prefix. The initial four words share one range
+/// check so short matches exit without stepping through the extension loop.
+#[inline(always)]
+fn extend_match(cur: &[u8], cand: &[u8], start_len: u32, max_len: u32) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if start_len + 32 <= max_len {
+        use crate::fast_bytes::load_u64_le;
+
+        let start = start_len as usize;
+        let cur_prefix = &cur[start..start + 32];
+        let cand_prefix = &cand[start..start + 32];
+        for offset in [0, 8, 16, 24] {
+            let xor = load_u64_le(cur_prefix, offset) ^ load_u64_le(cand_prefix, offset);
+            if xor != 0 {
+                return start_len + offset as u32 + (xor.trailing_zeros() >> 3);
+            }
         }
+        return lz_extend(cur, cand, start_len + 32, max_len);
     }
 
-    /// Raw-pointer skip_byte: maintains tree structure without recording matches.
-    ///
-    /// # Safety
-    ///
-    /// `input_ptr` must be valid for reads of at least `in_base_offset + cur_pos + nice_len` bytes.
-    #[cfg(feature = "unchecked")]
-    #[inline(always)]
-    pub unsafe fn skip_byte_raw(
-        &mut self,
-        input_ptr: *const u8,
-        in_base_offset: usize,
-        cur_pos: i32,
-        nice_len: u32,
-        max_search_depth: u32,
-        next_hashes: &mut [u32; 2],
-    ) {
-        unsafe {
-            self.advance_one_byte_raw::<false>(
-                input_ptr,
-                in_base_offset,
-                cur_pos,
-                nice_len,
-                nice_len,
-                max_search_depth,
-                next_hashes,
-                core::ptr::null_mut(),
-            );
-        }
-    }
-
-    /// Core raw-pointer method: advance one byte with all raw pointer access.
-    ///
-    /// Eliminates all fat pointers and bounds checks. Hash table access uses
-    /// `get_unchecked`, input access uses raw pointer arithmetic.
-    #[cfg(feature = "unchecked")]
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn advance_one_byte_raw<const RECORD_MATCHES: bool>(
-        &mut self,
-        input_ptr: *const u8,
-        in_base_offset: usize,
-        cur_pos: i32,
-        max_len: u32,
-        nice_len: u32,
-        max_search_depth: u32,
-        next_hashes: &mut [u32; 2],
-        matches_ptr: *mut LzMatch,
-    ) -> usize {
-        use super::raw::lz_extend_raw;
-        use crate::fast_bytes::{load_u32_le_ptr, prefetch_ptr};
-
-        unsafe {
-            let in_next = (in_base_offset as isize + cur_pos as isize) as usize;
-            let mut depth_remaining = max_search_depth;
-            let cutoff = cur_pos - MATCHFINDER_WINDOW_SIZE as i32;
-            let mut match_count = 0usize;
-            let mut best_len = 3u32;
-
-            // Precompute next position's hashes
-            let next_hashseq = load_u32_le_ptr(input_ptr, in_next + 1);
-            let hash3 = next_hashes[0] as usize;
-            let hash4 = next_hashes[1] as usize;
-            next_hashes[0] = lz_hash(next_hashseq & 0xFFFFFF, BT_MATCHFINDER_HASH3_ORDER);
-            next_hashes[1] = lz_hash(next_hashseq, BT_MATCHFINDER_HASH4_ORDER);
-            prefetch_ptr(
-                self.hash3_tab
-                    .as_ptr()
-                    .add(next_hashes[0] as usize * BT_MATCHFINDER_HASH3_WAYS)
-                    as *const u8,
-            );
-            prefetch_ptr(self.hash4_tab.as_ptr().add(next_hashes[1] as usize) as *const u8);
-
-            // Hash3: 2-way check for length 3 matches
-            let h3 = hash3 * BT_MATCHFINDER_HASH3_WAYS;
-            let cur_node_0 = *self.hash3_tab.get_unchecked(h3) as i32;
-            *self.hash3_tab.get_unchecked_mut(h3) = cur_pos as i16;
-            let cur_node_1 = *self.hash3_tab.get_unchecked(h3 + 1) as i32;
-            *self.hash3_tab.get_unchecked_mut(h3 + 1) = cur_node_0 as i16;
-
-            if RECORD_MATCHES && cur_node_0 > cutoff {
-                let seq3 = load_u32_le_ptr(input_ptr, in_next) & 0xFFFFFF;
-                let match0_pos = (in_base_offset as isize + cur_node_0 as isize) as usize;
-                if seq3 == load_u32_le_ptr(input_ptr, match0_pos) & 0xFFFFFF {
-                    *matches_ptr.add(match_count) = LzMatch {
-                        length: 3,
-                        offset: (in_next - match0_pos) as u16,
-                    };
-                    match_count += 1;
-                } else if cur_node_1 > cutoff {
-                    let match1_pos = (in_base_offset as isize + cur_node_1 as isize) as usize;
-                    if seq3 == load_u32_le_ptr(input_ptr, match1_pos) & 0xFFFFFF {
-                        *matches_ptr.add(match_count) = LzMatch {
-                            length: 3,
-                            offset: (in_next - match1_pos) as u16,
-                        };
-                        match_count += 1;
-                    }
-                }
-            }
-
-            // Hash4: binary tree for length 4+ matches
-            let mut cur_node = *self.hash4_tab.get_unchecked(hash4) as i32;
-            *self.hash4_tab.get_unchecked_mut(hash4) = cur_pos as i16;
-
-            let mut pending_lt_idx = Self::left_child_idx(cur_pos);
-            let mut pending_gt_idx = Self::right_child_idx(cur_pos);
-
-            let child_ptr = self.child_tab.as_mut_ptr();
-
-            if cur_node <= cutoff {
-                *child_ptr.add(pending_lt_idx) = MATCHFINDER_INITVAL;
-                *child_ptr.add(pending_gt_idx) = MATCHFINDER_INITVAL;
-                return match_count;
-            }
-
-            let mut best_lt_len = 0u32;
-            let mut best_gt_len = 0u32;
-            let mut len = 0u32;
-
-            loop {
-                let match_pos = (in_base_offset as isize + cur_node as isize) as usize;
-
-                if *input_ptr.add(match_pos + len as usize)
-                    == *input_ptr.add(in_next + len as usize)
-                {
-                    len = lz_extend_raw(
-                        input_ptr.add(in_next),
-                        input_ptr.add(match_pos),
-                        len + 1,
-                        max_len,
-                    );
-                    if !RECORD_MATCHES || len > best_len {
-                        if RECORD_MATCHES {
-                            best_len = len;
-                            *matches_ptr.add(match_count) = LzMatch {
-                                length: len as u16,
-                                offset: (in_next - match_pos) as u16,
-                            };
-                            match_count += 1;
-                        }
-                        if len >= nice_len {
-                            *child_ptr.add(pending_lt_idx) =
-                                *child_ptr.add(Self::left_child_idx(cur_node));
-                            *child_ptr.add(pending_gt_idx) =
-                                *child_ptr.add(Self::right_child_idx(cur_node));
-                            return match_count;
-                        }
-                    }
-                }
-
-                if *input_ptr.add(match_pos + len as usize) < *input_ptr.add(in_next + len as usize)
-                {
-                    *child_ptr.add(pending_lt_idx) = cur_node as i16;
-                    pending_lt_idx = Self::right_child_idx(cur_node);
-                    cur_node = *child_ptr.add(pending_lt_idx) as i32;
-                    best_lt_len = len;
-                    if best_gt_len < len {
-                        len = best_gt_len;
-                    }
-                } else {
-                    *child_ptr.add(pending_gt_idx) = cur_node as i16;
-                    pending_gt_idx = Self::left_child_idx(cur_node);
-                    cur_node = *child_ptr.add(pending_gt_idx) as i32;
-                    best_gt_len = len;
-                    if best_lt_len < len {
-                        len = best_lt_len;
-                    }
-                }
-
-                depth_remaining -= 1;
-                if cur_node <= cutoff || depth_remaining == 0 {
-                    *child_ptr.add(pending_lt_idx) = MATCHFINDER_INITVAL;
-                    *child_ptr.add(pending_gt_idx) = MATCHFINDER_INITVAL;
-                    return match_count;
-                }
-            }
-        } // unsafe
-    }
+    lz_extend(cur, cand, start_len, max_len)
 }

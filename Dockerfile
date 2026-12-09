@@ -13,7 +13,7 @@ WORKDIR /zenflate
 COPY . .
 
 # Pre-build benchmarks in release mode
-RUN cargo bench --no-run --features unchecked
+RUN cargo bench --no-run
 
 # Default: run the benchmark suite
-CMD ["cargo", "bench", "--features", "unchecked"]
+CMD ["cargo", "bench"]

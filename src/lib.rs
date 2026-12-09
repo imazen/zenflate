@@ -1,19 +1,20 @@
-//! zenflate: Pure Rust DEFLATE/zlib/gzip compression and decompression.
+//! Fast, 100% safe pure-Rust **gzip, zlib, and raw DEFLATE** compression and
+//! decompression — spanning sub-millisecond real-time compression through
+//! Zopfli-grade archival squeezing in one library, with zero C dependencies.
 //!
-//! Built on techniques from [libdeflate](https://github.com/ebiggers/libdeflate),
-//! [Zopfli](https://github.com/google/zopfli), and
-//! [Brotli](https://github.com/google/brotli).
-//!
-//! - **Compression** ([`Compressor` type][Compressor]) — buffer-to-buffer. Effort 0-200 with named
-//!   presets ([`CompressionLevel::balanced()`][CompressionLevel-balanced], etc.). Parallel gzip via
+//! - **Compression** ([`Compressor` type][Compressor]) — reusable
+//!   buffer-to-buffer compression across effort `0..=200` (named presets,
+//!   PNG-tuned modes, C `libdeflate` parity, and Zopfli-class full-optimal
+//!   parsing), cooperative time budgets, progressive best-result checkpoints,
+//!   and parallel gzip via
 //!   [`Compressor::gzip_compress_parallel()`][Compressor-gzip_compress_parallel].
-//! - **Decompression** ([`Decompressor`]) — buffer-to-buffer, fastest mode.
-//! - **Streaming decompression** ([`StreamDecompressor` type][StreamDecompressor]) — pull-based, works
-//!   with any [`InputSource` trait][InputSource] including `&[u8]` (zero-cost) and
-//!   [`BufReadSource` adapter][BufReadSource] for `std::io::BufRead`.
-//!
-//! All three DEFLATE-based formats (raw DEFLATE, zlib, gzip) are supported for
-//! both compression and decompression.
+//! - **Whole-buffer decompression** ([`Decompressor`]) — fastest path, works in
+//!   `no_std` without `alloc`.
+//! - **Streaming decompression** ([`StreamDecompressor` type][StreamDecompressor]) —
+//!   bounded-memory pull-based decoding over `&[u8]` or any `std::io::BufRead`
+//!   via [`BufReadSource` adapter][BufReadSource].
+//! - **Checksums & PNG strips** — SIMD-accelerated Adler-32 / CRC-32 and
+//!   parallel strip compression/decompression in `zenflate::png`.
 //!
 //! # Quick start
 //!
@@ -79,8 +80,9 @@
 //! [`CompressionLevel::new(n)`][CompressionLevel-new] accepts any effort 0-200
 //! for fine-grained control between presets. Higher effort within a strategy
 //! increases search depth and match quality. Efforts 31-200 engage the
-//! Zopfli-style full-optimal parser (`iterations = effort − 16`) — very slow,
-//! maximum density.
+//! Zopfli-style full-optimal parser — smoothly ramping from 3 iterations
+//! (effort 31) to 15 iterations (effort 43), exact peak scoring from effort 60
+//! up, and 184 iterations at effort 200.
 //!
 //! [`CompressionLevel::libdeflate(n)`][CompressionLevel-libdeflate] (0-12)
 //! produces byte-identical output with C libdeflate.
@@ -96,16 +98,14 @@
 //! | `avx512` | yes | AVX-512 SIMD tiers (implies `simd`) |
 //! | `threads` | yes | [`Compressor::gzip_compress_parallel()`][Compressor-gzip_compress_parallel] (implies `compress`) |
 //! | `scan` | no | Count-only stream inspection |
-//! | `unchecked` | no | Deprecated since 0.5.0. Uses unsafe unchecked accesses in some hot paths. |
 //!
-//! Remove `unchecked` from your dependency's feature list to use the safe
-//! implementation, which enforces `#![forbid(unsafe_code)]` in this crate.
+//! Every build enforces `#![forbid(unsafe_code)]` in this crate.
 //!
 //! Buffer-to-buffer decompression and both checksums are always available,
 //! including `no_std` without `alloc`; the error types implement
 //! [`core::error::Error`] unconditionally. For a minimal, fast-to-compile
-//! decoder use `default-features = false, features = ["std"]` — one
-//! dependency, no proc macros, scalar checksums.
+//! decoder use `default-features = false, features = ["std"]` — two minimal
+//! dependencies (`enough` + `how-far`), no proc macros, scalar checksums.
 
 #![cfg_attr(
     feature = "compress",
@@ -183,7 +183,7 @@
 [Compressor-gzip_compress_parallel]: https://docs.rs/zenflate/latest/zenflate/struct.Compressor.html#method.gzip_compress_parallel
 "
 )]
-#![cfg_attr(not(feature = "unchecked"), forbid(unsafe_code))]
+#![forbid(unsafe_code)]
 #![cfg_attr(not(feature = "std"), no_std)]
 
 #[cfg(feature = "alloc")]
@@ -208,7 +208,9 @@ pub mod png;
 
 pub use checksum::{Adler32Hasher, Crc32Hasher, adler32, adler32_combine, crc32, crc32_combine};
 #[cfg(feature = "compress")]
-pub use compress::{CompressionLevel, Compressor, CompressorSnapshot};
+pub use compress::{
+    Checkpoint, CheckpointAction, CompressionLevel, Compressor, CompressorSnapshot, TimeBudget,
+};
 #[cfg(all(feature = "alloc", feature = "std"))]
 pub use decompress::streaming::BufReadSource;
 #[cfg(feature = "alloc")]
@@ -216,10 +218,14 @@ pub use decompress::streaming::{DEFAULT_CAPACITY, InputSource, StreamDecompresso
 pub use decompress::{ChecksumPolicy, DecompressOutcome, Decompressor};
 #[cfg(feature = "scan")]
 pub use decompress::{ScanError, ScanOutcome, deflate_scan, zlib_scan};
-pub use enough::{Stop, StopReason, Unstoppable};
+#[cfg(all(feature = "scan", feature = "alloc"))]
+pub use decompress::{deflate_scan_with_pulse, zlib_scan_with_pulse};
+pub use enough::{AsStopReason, Stop, StopReason, Unstoppable};
 #[cfg(feature = "alloc")]
 pub use error::StreamError;
 pub use error::{CompressionError, DecompressionError};
+#[cfg(feature = "alloc")]
+pub use how_far::{NoPulse, Pulse, StopOnly};
 
 // ---------------------------------------------------------------------------
 // One-shot convenience functions

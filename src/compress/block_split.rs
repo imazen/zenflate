@@ -16,7 +16,7 @@ pub(crate) const NUM_OBSERVATION_TYPES: usize =
     NUM_LITERAL_OBSERVATION_TYPES + NUM_MATCH_OBSERVATION_TYPES;
 
 /// Number of observations between block-end checks.
-const NUM_OBSERVATIONS_PER_BLOCK_CHECK: u32 = 512;
+pub(crate) const NUM_OBSERVATIONS_PER_BLOCK_CHECK: u32 = 512;
 
 /// Minimum block length we'll use (5000 uncompressed bytes).
 pub(crate) const MIN_BLOCK_LENGTH: usize = 5000;
@@ -44,16 +44,30 @@ impl BlockSplitStats {
     /// Record a literal observation.
     #[inline(always)]
     pub fn observe_literal(&mut self, lit: u8) {
-        self.new_observations[((lit >> 5) as usize & 0x6) | (lit as usize & 1)] += 1;
+        self.count_literal(lit);
         self.num_new_observations += 1;
+    }
+
+    #[inline(always)]
+    pub(crate) fn count_literal(&mut self, lit: u8) {
+        self.new_observations[((lit >> 5) as usize & 0x6) | (lit as usize & 1)] += 1;
     }
 
     /// Record a match observation.
     #[inline(always)]
     #[allow(dead_code)]
     pub fn observe_match(&mut self, length: u32) {
-        self.new_observations[NUM_LITERAL_OBSERVATION_TYPES + (length >= 9) as usize] += 1;
+        self.count_match(length);
         self.num_new_observations += 1;
+    }
+
+    #[inline(always)]
+    pub(crate) fn count_match(&mut self, length: u32) {
+        self.new_observations[NUM_LITERAL_OBSERVATION_TYPES + (length >= 9) as usize] += 1;
+    }
+
+    pub(crate) fn update_pending_count(&mut self) {
+        self.num_new_observations = self.new_observations.iter().sum();
     }
 
     /// Merge new observations into the accumulated totals.
@@ -87,6 +101,56 @@ impl BlockSplitStats {
             return false;
         }
         self.do_end_block_check((in_next - in_block_begin) as u32)
+    }
+
+    /// Compare the latest histogram with the totals at the previous split check.
+    #[inline(never)]
+    pub(crate) fn should_end_block_from_freqs(
+        &mut self,
+        freqs: &super::block::DeflateFreqs,
+        block_length: u32,
+    ) -> bool {
+        self.update_pending_from_freqs(freqs);
+        self.num_new_observations >= NUM_OBSERVATIONS_PER_BLOCK_CHECK
+            && self.do_end_block_check(block_length)
+    }
+
+    /// Rebuild pending observations from the complete block frequencies.
+    #[inline(always)]
+    pub(crate) fn update_pending_from_freqs(&mut self, freqs: &super::block::DeflateFreqs) {
+        use super::block::LENGTH_SLOT;
+        use crate::constants::{DEFLATE_FIRST_LEN_SYM, DEFLATE_NUM_LEN_SYMS, DEFLATE_NUM_LITERALS};
+
+        const FIRST_LEN: usize = DEFLATE_FIRST_LEN_SYM as usize;
+        const FIRST_LONG: usize = FIRST_LEN + LENGTH_SLOT[9] as usize;
+        const LAST_LEN: usize = FIRST_LEN + DEFLATE_NUM_LEN_SYMS as usize;
+        let mut totals = [0; NUM_OBSERVATION_TYPES];
+        for (zone, lits) in freqs.litlen[..DEFLATE_NUM_LITERALS as usize]
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let mut even = 0;
+            let mut odd = 0;
+            for &[first, second] in lits.as_chunks::<2>().0 {
+                even += first;
+                odd += second;
+            }
+            totals[zone * 2] = even;
+            totals[zone * 2 + 1] = odd;
+        }
+        totals[NUM_LITERAL_OBSERVATION_TYPES] = freqs.litlen[FIRST_LEN..FIRST_LONG].iter().sum();
+        totals[NUM_LITERAL_OBSERVATION_TYPES + 1] = freqs.litlen[FIRST_LONG..LAST_LEN].iter().sum();
+        for ((new, previous), total) in self
+            .new_observations
+            .iter_mut()
+            .zip(self.observations)
+            .zip(totals)
+        {
+            *new = total - previous;
+        }
+        self.update_pending_count();
     }
 
     /// Core block-end check: compare old vs new observation distributions.
@@ -143,6 +207,10 @@ pub(crate) fn input_block_end(input: &[u8], begin: usize, end: usize, max_len: u
     } else {
         begin + max_len
     };
+    // A split must leave a minimum-sized block on either side.
+    if end - begin < 2 * MIN_BLOCK_LENGTH || max_end - begin < MIN_BLOCK_LENGTH {
+        return max_end;
+    }
     // Observe the input the way a runs-only parse would see it: a run of 5+
     // equal bytes is a literal plus one match observation, any other byte a
     // literal. That tokenization depends only on the input, so every parser
@@ -157,15 +225,12 @@ pub(crate) fn input_block_end(input: &[u8], begin: usize, end: usize, max_len: u
         let b = data[i];
         hist[LITERAL_CATEGORY[b as usize] as usize] += 1;
         n += 1;
-        let run = match data.get(i + 1..i + 5) {
-            Some(&[b1, b2, b3, b4]) => b1 == b && b2 == b && b3 == b && b4 == b,
-            _ => false,
-        };
+        let run = data
+            .get(i..i + 5)
+            .is_some_and(|word| word[..4] == word[1..]);
         if run {
-            let mut r = 5;
-            while r < 258 && i + r < data.len() && data[i + r] == b {
-                r += 1;
-            }
+            let cap = (i + 258).min(data.len());
+            let r = 5 + super::png_mode::run_length(data, i + 5, cap, b);
             hist[NUM_LITERAL_OBSERVATION_TYPES + (r > 9) as usize] += 1; // match length r - 1 >= 9
             n += 1;
             i += r;
@@ -185,4 +250,79 @@ pub(crate) fn input_block_end(input: &[u8], begin: usize, end: usize, max_len: u
         }
     }
     max_end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compress::block::{DeflateFreqs, LENGTH_SLOT};
+    use crate::constants::{DEFLATE_FIRST_LEN_SYM, DEFLATE_MAX_MATCH_LEN, DEFLATE_MIN_MATCH_LEN};
+
+    #[test]
+    fn input_split_accepts_a_minimum_block_after_split() {
+        let begin = 7;
+        let split = NUM_OBSERVATIONS_PER_BLOCK_CHECK as usize * 11;
+        let end = begin + split + MIN_BLOCK_LENGTH;
+        let mut input = alloc::vec![0; end];
+        // Eleven checkpoints, with an abrupt change at the final one.
+        let change = begin + split - NUM_OBSERVATIONS_PER_BLOCK_CHECK as usize;
+        for (i, byte) in input[begin..].iter_mut().enumerate() {
+            let category = if begin + i < change { 0 } else { 128 };
+            *byte = category | (i & 1) as u8;
+        }
+        assert_eq!(input_block_end(&input, begin, end, end), begin + split);
+        assert_eq!(input_block_end(&input, begin, end - 1, end), end - 1);
+        assert_eq!(
+            input_block_end(&input, begin, end, split - 1),
+            begin + split - 1
+        );
+
+        let short_end = begin + 2 * MIN_BLOCK_LENGTH - 1;
+        assert_eq!(input_block_end(&input, begin, short_end, end), short_end);
+    }
+
+    #[test]
+    fn split_checks_from_frequencies_match_recorded_observations() {
+        let mut freqs = DeflateFreqs::default();
+        let mut recorded = BlockSplitStats::new();
+        let mut derived = BlockSplitStats::new();
+        let mut check = |recorded: &mut BlockSplitStats, freqs: &DeflateFreqs, length: usize| {
+            let expected = recorded.should_end_block(0, length, length + MIN_BLOCK_LENGTH);
+            assert_eq!(
+                derived.should_end_block_from_freqs(freqs, length as u32),
+                expected
+            );
+            assert_eq!(derived.observations, recorded.observations);
+            assert_eq!(derived.new_observations, recorded.new_observations);
+            assert_eq!(derived.num_observations, recorded.num_observations);
+            assert_eq!(derived.num_new_observations, recorded.num_new_observations);
+            expected
+        };
+
+        for literal in 0..=u8::MAX {
+            for _ in 0..1 + literal % 3 {
+                recorded.observe_literal(literal);
+                freqs.litlen[usize::from(literal)] += 1;
+            }
+        }
+        assert_eq!(
+            recorded.num_new_observations,
+            NUM_OBSERVATIONS_PER_BLOCK_CHECK - 1
+        );
+        assert!(!check(&mut recorded, &freqs, MIN_BLOCK_LENGTH));
+
+        for length in DEFLATE_MIN_MATCH_LEN..=DEFLATE_MAX_MATCH_LEN {
+            recorded.observe_match(length);
+            let slot = LENGTH_SLOT[length as usize];
+            freqs.litlen[DEFLATE_FIRST_LEN_SYM as usize + usize::from(slot)] += 1;
+        }
+        assert!(!check(&mut recorded, &freqs, 12000));
+        assert_eq!(recorded.num_new_observations, 0);
+
+        for _ in 0..2 * NUM_OBSERVATIONS_PER_BLOCK_CHECK {
+            recorded.observe_literal(u8::MAX);
+            freqs.litlen[usize::from(u8::MAX)] += 1;
+        }
+        assert!(check(&mut recorded, &freqs, 15000));
+    }
 }

@@ -1,5 +1,5 @@
 # zenflate public API — additions from non-default features
-# features: alloc,avx512,compress,scan,simd,std,threads,unchecked
+# features: alloc,avx512,compress,scan,simd,std,threads
 # (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
 # Encodings: crate-name prefix stripped; auto traits collapse to a
 # count + exceptions; trait impls collapse to one roster line per
@@ -10,16 +10,16 @@
 ## summary
 #
 #   pub types (struct/enum/trait/alias)         4
-#   free functions                              4
+#   free functions                              8
 #   struct fields                              12
-#   trait roster entries (type × trait)        17
+#   trait roster entries (type × trait)        14
 #   auto-trait-complete types                   2
 #
 # per-module pub lines:
-#   (root)                           10
-#   decompress                       10
+#   (root)                           12
+#   decompress                       12
 
-## items (16 lines)
+## items (18 lines)
 
 pub decompress::ScanError::error: error::DecompressionError
 pub decompress::ScanError::input_pos: usize
@@ -36,12 +36,14 @@ pub ScanOutcome::input_consumed: usize
 pub ScanOutcome::output_len: usize
 pub ScanOutcome::stopped: bool
 pub fn deflate_scan(&[u8], core::option::Option<usize>, impl enough::Stop) -> core::result::Result<ScanOutcome, ScanError> [also: decompress]
+pub fn deflate_scan_with_pulse(&[u8], core::option::Option<usize>, &dyn how_far::pulse::Pulse) -> core::result::Result<ScanOutcome, ScanError> [also: decompress]
 pub fn zlib_scan(&[u8], core::option::Option<usize>, impl enough::Stop) -> core::result::Result<ScanOutcome, ScanError> [also: decompress]
+pub fn zlib_scan_with_pulse(&[u8], core::option::Option<usize>, &dyn how_far::pulse::Pulse) -> core::result::Result<ScanOutcome, ScanError> [also: decompress]
 
 ## trait impls (2 types)
 
-ScanError: Clone, Copy, Debug, Display, Eq, Error, Forget, Move, PartialEq
-ScanOutcome: Clone, Copy, Debug, Eq, Forget, Hash, Move, PartialEq
+ScanError: Clone, Copy, Debug, Display, Eq, Error, PartialEq, enough::reason::AsStopReason
+ScanOutcome: Clone, Copy, Debug, Eq, Hash, PartialEq
 
 ## auto traits
 

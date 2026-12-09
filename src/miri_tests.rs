@@ -1,4 +1,4 @@
-//! Bounded checks for the unsafe byte helpers and their compression callers.
+//! Bounded checks for the byte helpers and their compression callers.
 //! Run natively too; broad conformance, large-input and C-oracle tests stay in CI.
 
 use crate::{CompressionLevel, Compressor, Decompressor, Unstoppable};
@@ -22,14 +22,6 @@ fn byte_access_boundaries() {
         for off in 0..=input.len() - 4 {
             let expected = u32::from_le_bytes(input[off..off + 4].try_into().unwrap());
             assert_eq!(crate::fast_bytes::load_u32_le(input, off), expected);
-            #[cfg(feature = "unchecked")]
-            // SAFETY: each tested access ends within input, including its final byte.
-            unsafe {
-                assert_eq!(
-                    crate::fast_bytes::load_u32_le_ptr(input.as_ptr(), off),
-                    expected
-                );
-            }
         }
         for (off, &expected) in input.iter().enumerate() {
             assert_eq!(crate::fast_bytes::get_byte(input, off), expected);
@@ -37,9 +29,8 @@ fn byte_access_boundaries() {
     }
 }
 
-#[cfg(feature = "unchecked")]
 #[test]
-fn raw_match_extension_boundaries() {
+fn match_extension_boundaries() {
     for len in 0..=33 {
         for mismatch in 0..=len {
             // Offset one exercises unaligned word reads; the allocation ends
@@ -49,15 +40,7 @@ fn raw_match_extension_boundaries() {
             if mismatch < len {
                 right[1 + mismatch] = 8;
             }
-            // SAFETY: both pointers have len readable bytes after the offset.
-            let actual = unsafe {
-                crate::matchfinder::raw::lz_extend_raw(
-                    left.as_ptr().add(1),
-                    right.as_ptr().add(1),
-                    0,
-                    len as u32,
-                )
-            };
+            let actual = crate::matchfinder::lz_extend(&left[1..], &right[1..], 0, len as u32);
             assert_eq!(actual as usize, mismatch);
         }
     }
@@ -65,7 +48,7 @@ fn raw_match_extension_boundaries() {
 
 #[test]
 fn compression_callers_and_reuse() {
-    // Representative unchecked callers, including raw-pointer near-optimal paths.
+    // Representative callers, including near-optimal paths.
     for level in [
         CompressionLevel::new(1),
         CompressionLevel::new(6),

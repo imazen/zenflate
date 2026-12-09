@@ -30,8 +30,9 @@
 //!   pauses for a few blocks.
 //! - **A 256-byte cap on the skip-ahead step,** so one long matchless stretch
 //!   can't carry the parser across a compressible region.
-//! - **Fixed 128 KiB blocks**, so every effort splits the input identically
-//!   and the guard compares like with like.
+//! - **Shared block boundaries.** Runs-only and hash-chain efforts use
+//!   128 KiB blocks by default and 256 KiB on run-heavy inputs. The guard
+//!   compares parses over the same input bytes.
 //!
 //! Blocks are written by zenflate's regular block writer, which picks the
 //! cheapest of dynamic Huffman, static Huffman and stored per block.
@@ -54,16 +55,14 @@ use crate::fast_bytes::load_u64_le;
 /// Hash table size (entries). Fixed so `idx & PNG_HASH_MASK` is provably in bounds.
 const PNG_HASH_SIZE: usize = 1 << 16;
 const PNG_HASH_MASK: usize = PNG_HASH_SIZE - 1;
+const PNG_HASH_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// DEFLATE window: farthest a match may reach back.
 const WINDOW: usize = 32768;
 
-/// Block length (input bytes). Fixed so every rung splits identically.
+/// Default block length for the runs-only and hash-chain rungs.
 const PNG_BLOCK_LEN: usize = 128 * 1024;
-
-/// Sequences per block: matches are at least 4 bytes and never cross a block
-/// end, so this never fills (longest block is `PNG_BLOCK_LEN + MIN_BLOCK_LENGTH`).
-pub(crate) const PNG_SEQ_STORE_LENGTH: usize = (PNG_BLOCK_LEN + MIN_BLOCK_LENGTH) / 4 + 2;
+const LARGE_PNG_BLOCK_LEN: usize = 256 * 1024;
 
 /// Tuning for the PNG parser.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -134,7 +133,7 @@ pub(crate) struct PngMatchfinder {
     /// Active table mask (small inputs only clear and use a prefix).
     mask: usize,
     /// Runs-only parse of the current block (see the guard in `compress_png`).
-    runs: Box<RunsParse>,
+    runs: Box<RunsGuard>,
 }
 
 #[derive(Clone)]
@@ -162,12 +161,7 @@ impl PngMatchfinder {
                     .unwrap()
             }),
             mask: PNG_HASH_MASK,
-            runs: Box::new(RunsParse {
-                seqs: alloc::vec![Sequence::default(); PNG_SEQ_STORE_LENGTH],
-                freqs: DeflateFreqs::default(),
-                codes: DeflateCodes::default(),
-                n: 0,
-            }),
+            runs: Box::new(RunsGuard::new()),
         }
     }
 
@@ -180,13 +174,13 @@ impl PngMatchfinder {
     }
 
     #[inline(always)]
-    fn index(&self, key: u64) -> usize {
-        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize & self.mask & PNG_HASH_MASK
+    fn index(&self, word: u64, multiplier: u64) -> usize {
+        (word.wrapping_mul(multiplier) >> 48) as usize & self.mask & PNG_HASH_MASK
     }
 
     #[inline(always)]
-    fn insert(&mut self, key: u64, pos: usize) {
-        let i = self.index(key);
+    fn insert(&mut self, word: u64, pos: usize, multiplier: u64) {
+        let i = self.index(word, multiplier);
         let prev = self.tab[i];
         self.tab[i] = pos as u32;
         if let Some(links) = self.links.as_mut() {
@@ -197,9 +191,9 @@ impl PngMatchfinder {
     /// Insert `ip` and return the longest verified match (nearest on ties)
     /// as `(start, length, distance)`; length 0 = none.
     ///
-    /// `key` is the cursor's 8 bytes shifted left by `mm_shift`, so only the
-    /// low `min_match` bytes take part. Matches extend backwards down to
-    /// `last` (the start of the pending literal run) and forwards to 258.
+    /// Only the low `min_match` bytes of the cursor word take part. Matches
+    /// extend backwards down to `last`, the start of the pending literal
+    /// run, and forwards to 258.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn find(
@@ -208,12 +202,13 @@ impl PngMatchfinder {
         ip: usize,
         last: usize,
         end: usize,
-        key: u64,
+        word: u64,
         cfg: &ParseCfg,
     ) -> (usize, usize, usize) {
         let max_len = DEFLATE_MAX_MATCH_LEN as usize;
         let (mm, mm_shift) = (cfg.mm, cfg.mm_shift);
-        let i = self.index(key);
+        let key = word << mm_shift;
+        let i = self.index(word, cfg.hash_multiplier);
         let mut cand = self.tab[i];
         self.tab[i] = ip as u32;
         if let Some(links) = self.links.as_mut() {
@@ -259,18 +254,6 @@ impl PngMatchfinder {
 
 /// Count literal frequencies for a finished block (4 interleaved histograms).
 fn count_literals(block: &[u8], sequences: &[Sequence], freqs: &mut DeflateFreqs) {
-    if block.len() <= 8 * 1024 {
-        let mut pos = 0;
-        for seq in sequences {
-            let end = pos + seq.litrunlen() as usize;
-            for &byte in &block[pos..end] {
-                freqs.litlen[byte as usize] += 1;
-            }
-            pos = end + seq.length() as usize;
-        }
-        return;
-    }
-
     let mut h = [[0u32; 256]; 4];
     let mut pos = 0usize;
     for seq in sequences {
@@ -293,9 +276,53 @@ fn count_literals(block: &[u8], sequences: &[Sequence], freqs: &mut DeflateFreqs
     }
 }
 
+/// Count the runs-only parse's literals using the main parse on literal-heavy blocks.
+fn count_runs_literals(
+    block: &[u8],
+    main: &[Sequence],
+    main_freqs: &DeflateFreqs,
+    runs: &[Sequence],
+    runs_freqs: &mut DeflateFreqs,
+) {
+    let literal_count: u32 = main_freqs.litlen[..256].iter().sum();
+    let matched = block.len() - literal_count as usize;
+    let limit = block.len() / 8;
+    if matched > limit
+        || runs.iter().map(|seq| seq.length() as usize).sum::<usize>() > limit - matched
+    {
+        count_literals(block, runs, runs_freqs);
+        return;
+    }
+
+    let hist = &mut runs_freqs.litlen[..256];
+    hist.copy_from_slice(&main_freqs.litlen[..256]);
+    // Add each main match to reconstruct the histogram of the whole block.
+    let mut pos = 0;
+    for seq in main {
+        pos += seq.litrunlen() as usize;
+        let end = pos + seq.length() as usize;
+        for &byte in &block[pos..end] {
+            hist[byte as usize] += 1;
+        }
+        pos = end;
+    }
+
+    // The runs-only parse emits distance-one matches. Every byte covered
+    // by each match equals its first byte.
+    let mut pos = 0;
+    for seq in runs {
+        pos += seq.litrunlen() as usize;
+        let len = seq.length();
+        if len != 0 {
+            hist[block[pos] as usize] -= len;
+        }
+        pos += len as usize;
+    }
+}
+
 /// Number of bytes equal to `b` in `data[start..cap]`, from the start.
 #[inline(always)]
-fn run_length(data: &[u8], start: usize, cap: usize, b: u8) -> usize {
+pub(super) fn run_length(data: &[u8], start: usize, cap: usize, b: u8) -> usize {
     let pat = u64::from_ne_bytes([b; 8]);
     let mut n = 0;
     while start + n + 8 <= cap {
@@ -361,6 +388,7 @@ const RUNS_ONLY_CFG: ParseCfg = ParseCfg {
     skip_shift: 4,
     mm: 8,
     mm_shift: 0,
+    hash_multiplier: PNG_HASH_MULTIPLIER,
     depth: 1,
     nice: DEFLATE_MAX_MATCH_LEN as usize,
 };
@@ -370,19 +398,21 @@ struct ParseCfg {
     skip_shift: u32,
     mm: usize,
     mm_shift: u32,
+    hash_multiplier: u64,
     depth: u32,
     nice: usize,
 }
 
-/// Parse `input[begin..end]` into `seqs`/`freqs` (literal frequencies
-/// included, end-of-block not). Matches never cross `end`, so every rung
+/// Parse `input[begin..end]` into `seqs` and count match frequencies.
+/// Count literals too when `COUNT_LITERALS` is true. Matches never cross
+/// `end`, so every rung
 /// splits the input into identical blocks. Returns the index of the final
 /// (literal-only) sequence.
 ///
 /// `mf = None` parses runs only.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn parse_block(
+fn parse_block<const COUNT_LITERALS: bool>(
     input: &[u8],
     begin: usize,
     end: usize,
@@ -431,7 +461,7 @@ fn parse_block(
             let e = run_end + run_length(input, run_end, cap, b);
             (ms, e - ms, 1)
         } else if let Some(mf) = mf.as_deref_mut() {
-            mf.find(input, ip, last, end, v << cfg.mm_shift, cfg)
+            mf.find(input, ip, last, end, v, cfg)
         } else {
             (0, 0, 0)
         };
@@ -452,8 +482,8 @@ fn parse_block(
         {
             let hi = m_end.min(full_input.len() - 8);
             for (p, window) in (ip + 1..hi).zip(full_input[ip + 1..].windows(8)) {
-                let key = u64::from_le_bytes(window.try_into().unwrap()) << cfg.mm_shift;
-                mf.insert(key, p);
+                let word = u64::from_le_bytes(window.try_into().unwrap());
+                mf.insert(word, p, cfg.hash_multiplier);
             }
         }
 
@@ -462,37 +492,44 @@ fn parse_block(
     }
 
     seqs[seq_idx].litrunlen_and_length += (end - last) as u32;
-    count_literals(&input[begin..end], &seqs[..=seq_idx], freqs);
+    if COUNT_LITERALS {
+        count_literals(&input[begin..end], &seqs[..=seq_idx], freqs);
+    }
     Ok(seq_idx)
 }
 
-/// The runs-only guard for `png()` rungs built on the general lazy parsers
-/// (`png(10..)`): before a block is written, parse the same bytes runs-only
-/// and report whether that parse is cheaper. Same rule as the guard in
-/// `compress_png_inner`, including the pause after a clear loss.
+/// Compare a runs-only parse with the main PNG parse of the same block.
+/// At higher efforts, repeated losses can extend the pause between
+/// comparisons until runs win a block.
 #[derive(Clone)]
 pub(crate) struct RunsGuard {
     parse: RunsParse,
     skip: u32,
+    losing_comparisons: u8,
+    saw_run_win: bool,
 }
 
 impl RunsGuard {
-    /// A guard for blocks of up to `max_block` input bytes.
-    pub(crate) fn new(max_block: usize) -> Self {
+    /// Create a guard with scratch allocated on the first comparison.
+    pub(crate) fn new() -> Self {
         Self {
             parse: RunsParse {
-                seqs: alloc::vec![Sequence::default(); (max_block + MIN_BLOCK_LENGTH) / 4 + 2],
+                seqs: Vec::new(),
                 freqs: DeflateFreqs::default(),
                 codes: DeflateCodes::default(),
                 n: 0,
             },
             skip: 0,
+            losing_comparisons: 0,
+            saw_run_win: false,
         }
     }
 
     /// Reset between compressions.
     pub(crate) fn reset(&mut self) {
         self.skip = 0;
+        self.losing_comparisons = 0;
+        self.saw_run_win = false;
     }
 
     /// Parse `input[begin..end]` runs-only and compare it with the main parse
@@ -518,7 +555,7 @@ impl RunsGuard {
         }
         let runs_bits = self.parse_runs(input, begin, end, static_codes, stop)?;
         let main_bits = block_bits(freqs, main_codes, static_codes);
-        Ok(Some(self.judge(runs_bits, main_bits)))
+        Ok(Some(self.judge(runs_bits, main_bits, true)))
     }
 
     /// For parsers that build their own codes (the near-optimal `png()`
@@ -540,7 +577,7 @@ impl RunsGuard {
             return Ok(false);
         }
         let runs_bits = self.parse_runs(input, begin, end, static_codes, stop)?;
-        Ok(self.judge(runs_bits, main_bits))
+        Ok(self.judge(runs_bits, main_bits, false))
     }
 
     /// Runs-only parse of `input[begin..end]`; returns its size in bits.
@@ -553,25 +590,38 @@ impl RunsGuard {
         stop: Option<&dyn enough::Stop>,
     ) -> Result<u32, CompressionError> {
         let r = &mut self.parse;
-        r.n = parse_block(
-            input,
-            begin,
-            end,
-            None,
-            &RUNS_ONLY_CFG,
-            &mut r.seqs,
-            &mut r.freqs,
-            &stop,
-        )?;
+        // Each runs-only match consumes at least four bytes. Keep a slot
+        // for the final literals and reuse the allocation across blocks.
+        let needed = (end - begin) / 4 + 2;
+        if r.seqs.len() < needed {
+            r.seqs.reserve_exact(needed - r.seqs.len());
+            r.seqs.resize(needed, Sequence::default());
+        }
+        match stop {
+            Some(stop) => r.parse_runs(input, begin, end, &stop)?,
+            None => r.parse_runs(input, begin, end, &enough::Unstoppable)?,
+        }
         Ok(block_bits(&r.freqs, &mut r.codes, static_codes))
     }
 
     /// Whether runs-only (`runs_bits`) wins; pauses after a clear loss.
-    fn judge(&mut self, runs_bits: u32, main_bits: u32) -> bool {
-        if runs_bits > main_bits + main_bits / 8 {
+    fn judge(&mut self, runs_bits: u32, main_bits: u32, extend_pause: bool) -> bool {
+        let runs_win = runs_bits < main_bits;
+        // If runs have helped on this input, keep the ordinary comparison
+        // schedule. Otherwise, extend the pause after four clear losses.
+        self.saw_run_win |= extend_pause && runs_win;
+        if extend_pause && !self.saw_run_win && runs_bits > main_bits + main_bits / 64 {
+            self.losing_comparisons = self.losing_comparisons.saturating_add(1);
+        } else {
+            self.losing_comparisons = 0;
+        }
+
+        if self.losing_comparisons >= 4 {
+            self.skip = 7;
+        } else if runs_bits > main_bits + main_bits / 8 {
             self.skip = 3;
         }
-        runs_bits < main_bits
+        runs_win
     }
 
     /// The last runs-only parse: its sequences, frequencies and codes.
@@ -581,6 +631,29 @@ impl RunsGuard {
             &mut self.parse.freqs,
             &self.parse.codes,
         )
+    }
+}
+
+impl RunsParse {
+    #[inline(always)]
+    fn parse_runs(
+        &mut self,
+        input: &[u8],
+        begin: usize,
+        end: usize,
+        stop: &impl enough::Stop,
+    ) -> Result<(), CompressionError> {
+        self.n = parse_block::<true>(
+            input,
+            begin,
+            end,
+            None,
+            &RUNS_ONLY_CFG,
+            &mut self.seqs,
+            &mut self.freqs,
+            stop,
+        )?;
+        Ok(())
     }
 }
 
@@ -618,7 +691,7 @@ impl Compressor {
         os: &mut OutputBitstream<'_>,
         input: &[u8],
         params: PngParams,
-        stop: Option<&dyn enough::Stop>,
+        ctl: super::budget::Control<'_>,
     ) -> Result<(), CompressionError> {
         let mut mf = if params.hash {
             Some(self.png_mf.take().expect("png_mf is present between calls"))
@@ -627,11 +700,16 @@ impl Compressor {
         };
         // Resolve the optional token before parsing. The Unstoppable instance
         // compiles without the polling branch or its progress counter.
-        let result = match stop {
-            Some(stop) => self.compress_png_inner(mf.as_deref_mut(), os, input, params, &stop),
-            None => {
-                self.compress_png_inner(mf.as_deref_mut(), os, input, params, &enough::Unstoppable)
-            }
+        let result = match ctl.stop {
+            Some(stop) => self.compress_png_inner(mf.as_deref_mut(), os, input, params, &stop, ctl),
+            None => self.compress_png_inner(
+                mf.as_deref_mut(),
+                os,
+                input,
+                params,
+                &enough::Unstoppable,
+                ctl,
+            ),
         };
         // Restore on every path: an early return (stop) must leave the
         // compressor reusable.
@@ -648,18 +726,43 @@ impl Compressor {
         input: &[u8],
         params: PngParams,
         stop: &impl enough::Stop,
+        ctl: super::budget::Control<'_>,
     ) -> Result<(), CompressionError> {
+        let data = &input[self.chunk_start..];
+        // Run-heavy scanlines benefit from sharing a Huffman table over more
+        // rows. Use the same boundaries in the runs-only and hash-chain rungs.
+        let block_len =
+            if data.len() >= LARGE_PNG_BLOCK_LEN && super::mostly_repeated_words::<3>(data) {
+                LARGE_PNG_BLOCK_LEN
+            } else {
+                PNG_BLOCK_LEN
+            };
+        // Each match consumes at least four bytes. Include the short tail a
+        // block can absorb and leave room for its final literal run.
+        let sequence_count = data.len().min(block_len + MIN_BLOCK_LENGTH) / 4 + 2;
+        if self.sequences.len() < sequence_count {
+            self.sequences.resize(sequence_count, Sequence::default());
+        }
         if let Some(mf) = mf.as_deref_mut() {
-            mf.init(input.len() - self.chunk_start);
+            mf.init(data.len());
+            mf.runs.reset();
+            let runs = &mut mf.runs.parse.seqs;
+            if runs.len() < sequence_count {
+                runs.resize(sequence_count, Sequence::default());
+            }
         }
 
         let in_end = input.len();
         let mut ip = self.chunk_start;
         let mm = params.min_match.clamp(4, 8) as usize;
+        let mm_shift = 64 - 8 * mm as u32;
         let cfg = ParseCfg {
             skip_shift: params.skip_shift,
             mm,
-            mm_shift: 64 - 8 * mm as u32,
+            mm_shift,
+            // Shifting the multiplier gives the same wrapping product as
+            // shifting each word before multiplying.
+            hash_multiplier: PNG_HASH_MULTIPLIER << mm_shift,
             depth: params.chain_depth.max(1),
             nice: params.nice_len.clamp(mm as u32, DEFLATE_MAX_MATCH_LEN) as usize,
         };
@@ -668,23 +771,30 @@ impl Compressor {
         if let Some(mf) = mf.as_mut() {
             let warm_end = ip.min(in_end.saturating_sub(8));
             for p in ip.saturating_sub(WINDOW)..warm_end {
-                mf.insert(load_u64_le(input, p) << cfg.mm_shift, p);
+                mf.insert(load_u64_le(input, p), p, cfg.hash_multiplier);
             }
         }
 
-        // Blocks left before the runs-only comparison runs again.
-        let mut runs_skip = 0u32;
+        let extend_runs_pause = self.level.effort == 9;
 
         while ip < in_end && !os.overflow {
-            stop.check()?;
+            match stop.check() {
+                Ok(()) => {}
+                Err(r) if ctl.soft_timeout && r.is_timed_out() => {
+                    Self::write_uncompressed(os, &input[ip..in_end], !self.force_nonfinal);
+                    ctl.advance(in_end - ip);
+                    return Ok(());
+                }
+                Err(r) => return Err(CompressionError::Stopped(r)),
+            }
             let begin = ip;
-            let end = if in_end - begin < PNG_BLOCK_LEN + MIN_BLOCK_LENGTH {
+            let end = if in_end - begin < block_len + MIN_BLOCK_LENGTH {
                 in_end
             } else {
-                begin + PNG_BLOCK_LEN
+                begin + block_len
             };
 
-            let n = parse_block(
+            let n = match parse_block::<true>(
                 input,
                 begin,
                 end,
@@ -693,23 +803,29 @@ impl Compressor {
                 &mut self.sequences,
                 &mut self.freqs,
                 stop,
-            )?;
+            ) {
+                Ok(n) => n,
+                Err(CompressionError::Stopped(r)) if ctl.soft_timeout && r.is_timed_out() => {
+                    Self::write_uncompressed(os, &input[begin..in_end], !self.force_nonfinal);
+                    ctl.advance(in_end - begin);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
 
             // Guard: on flat-colour art, far LZ77 matches split runs and
             // spread the offset codes (which also makes every run's
             // distance-1 code longer), and the runs-only parse of a block can
             // be up to ~10% smaller. Parse the block runs-only too and emit
-            // the cheaper parse. When runs-only loses by more than 1/8
-            // (photo-like content) the next 3 blocks skip the comparison.
+            // the cheaper parse. Space out comparisons after clear losses.
             let mut use_runs = false;
             let mut compared = false;
             if let Some(mf) = mf.as_deref_mut() {
-                if runs_skip > 0 {
-                    runs_skip -= 1;
+                if mf.runs.skip > 0 {
+                    mf.runs.skip -= 1;
                 } else {
-                    compared = true;
-                    let runs = &mut mf.runs;
-                    runs.n = parse_block(
+                    let runs = &mut mf.runs.parse;
+                    match parse_block::<false>(
                         input,
                         begin,
                         end,
@@ -718,12 +834,29 @@ impl Compressor {
                         &mut runs.seqs,
                         &mut runs.freqs,
                         stop,
-                    )?;
-                    let main_bits = block_bits(&self.freqs, &mut self.codes, &self.static_codes);
-                    let runs_bits = block_bits(&runs.freqs, &mut runs.codes, &self.static_codes);
-                    use_runs = runs_bits < main_bits;
-                    if runs_bits > main_bits + main_bits / 8 {
-                        runs_skip = 3;
+                    ) {
+                        Ok(rn) => {
+                            compared = true;
+                            runs.n = rn;
+                            count_runs_literals(
+                                &input[begin..end],
+                                &self.sequences[..=n],
+                                &self.freqs,
+                                &runs.seqs[..=runs.n],
+                                &mut runs.freqs,
+                            );
+                            let main_bits =
+                                block_bits(&self.freqs, &mut self.codes, &self.static_codes);
+                            let runs_bits =
+                                block_bits(&runs.freqs, &mut runs.codes, &self.static_codes);
+                            use_runs = mf.runs.judge(runs_bits, main_bits, extend_runs_pause);
+                        }
+                        Err(CompressionError::Stopped(r))
+                            if ctl.soft_timeout && r.is_timed_out() =>
+                        {
+                            // Keep the already-completed main parse for this block.
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
             }
@@ -732,16 +865,19 @@ impl Compressor {
             let is_final = !self.force_nonfinal && end >= in_end;
             match mf.as_deref_mut() {
                 // Codes were built by the cost comparison; don't build them again.
-                Some(mf) if use_runs => finish_block_with_codes(
-                    os,
-                    block,
-                    block.len(),
-                    &mf.runs.seqs[..=mf.runs.n],
-                    &mut mf.runs.freqs,
-                    &mf.runs.codes,
-                    &self.static_codes,
-                    is_final,
-                ),
+                Some(mf) if use_runs => {
+                    let (sequences, freqs, codes) = mf.runs.parse();
+                    finish_block_with_codes(
+                        os,
+                        block,
+                        block.len(),
+                        sequences,
+                        freqs,
+                        codes,
+                        &self.static_codes,
+                        is_final,
+                    )
+                }
                 _ if compared => finish_block_with_codes(
                     os,
                     block,
@@ -764,6 +900,7 @@ impl Compressor {
                 ),
             }
 
+            ctl.advance(block.len());
             ip = end;
         }
         Ok(())
@@ -775,6 +912,79 @@ mod tests {
     use super::super::{CompressionLevel, Compressor};
     use alloc::vec;
     use alloc::vec::Vec;
+
+    #[test]
+    fn lazy_guard_extends_pause_only_until_runs_win() {
+        let mut guard = super::RunsGuard::new();
+        for _ in 0..3 {
+            assert!(!guard.judge(1_030, 1_000, true));
+            assert_eq!(guard.skip, 0);
+        }
+        assert!(!guard.judge(1_030, 1_000, true));
+        assert_eq!(guard.skip, 7);
+
+        // The next comparison takes place after the pause.
+        guard.skip = 0;
+        assert!(guard.judge(950, 1_000, true));
+        for _ in 0..4 {
+            assert!(!guard.judge(1_030, 1_000, true));
+            assert_eq!(guard.skip, 0);
+        }
+
+        guard.reset();
+        for _ in 0..4 {
+            assert!(!guard.judge(1_030, 1_000, true));
+        }
+        assert_eq!(guard.skip, 7);
+        guard.reset();
+        for _ in 0..4 {
+            assert!(!guard.judge(1_130, 1_000, false));
+            assert_eq!(guard.skip, 3);
+            guard.skip = 0;
+        }
+    }
+
+    #[test]
+    fn runs_histogram_matches_direct_count_for_distinct_parses() {
+        use super::super::sequences::SEQ_LENGTH_SHIFT;
+        use super::{DeflateFreqs, Sequence, count_literals, count_runs_literals};
+
+        let mut input = [17; 128];
+        input[..12].copy_from_slice(b"xyxyxybaaaaa");
+        // Both parses cover four bytes with a match, at different positions.
+        // Only the longer block uses the shared histogram.
+        for block in [&input[..16], &input[..]] {
+            let main = [
+                Sequence {
+                    litrunlen_and_length: 2 | (4 << SEQ_LENGTH_SHIFT),
+                    offset: 2,
+                    ..Sequence::default()
+                },
+                Sequence {
+                    litrunlen_and_length: (block.len() - 6) as u32,
+                    ..Sequence::default()
+                },
+            ];
+            let runs = [
+                Sequence {
+                    litrunlen_and_length: 8 | (4 << SEQ_LENGTH_SHIFT),
+                    offset: 1,
+                    ..Sequence::default()
+                },
+                Sequence {
+                    litrunlen_and_length: (block.len() - 12) as u32,
+                    ..Sequence::default()
+                },
+            ];
+            let mut main_freqs = DeflateFreqs::default();
+            let mut expected = DeflateFreqs::default();
+            let mut actual = DeflateFreqs::default();
+            count_literals(block, &main, &mut main_freqs);
+            count_literals(block, &runs, &mut expected);
+            count_runs_literals(block, &main, &main_freqs, &runs, &mut actual);
+            assert_eq!(actual.litlen, expected.litlen);
+        }
+    }
 
     #[test]
     fn run_word_tail_stops_at_first_mismatch() {
@@ -791,6 +1001,39 @@ mod tests {
                 bytes[1 + mismatch] = 42;
             }
         }
+    }
+
+    #[test]
+    fn runs_guard_honors_cancellation_and_remains_reusable() {
+        struct Cancel;
+        impl enough::Stop for Cancel {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                Err(enough::StopReason::Cancelled)
+            }
+        }
+
+        let input = noise(2 * super::STOP_CHECK_INTERVAL, 42);
+        let mut guard = super::RunsGuard::new();
+        let mut static_codes = super::DeflateCodes::default();
+        super::super::block::init_static_codes(
+            &mut super::DeflateFreqs::default(),
+            &mut static_codes,
+        );
+        let expected_bits = guard
+            .parse_runs(&input, 0, input.len(), &static_codes, None)
+            .unwrap();
+        assert!(matches!(
+            guard.parse_runs(&input, 0, input.len(), &static_codes, Some(&Cancel)),
+            Err(crate::CompressionError::Stopped(
+                enough::StopReason::Cancelled
+            ))
+        ));
+        assert_eq!(
+            guard
+                .parse_runs(&input, 0, input.len(), &static_codes, None)
+                .unwrap(),
+            expected_bits
+        );
     }
 
     /// Deterministic xorshift bytes.
@@ -1004,7 +1247,7 @@ mod tests {
     }
 
     /// png(3..=9) compare every block with png(2)'s own runs-only parse, so
-    /// none is larger than png(2) (same fixed-size blocks), and where
+    /// none is larger than png(2) (same block boundaries), and where
     /// runs-only wins every block they emit png(2)'s exact bytes. Before the
     /// guard used png(2)'s settings, png(5..=9) parsed "runs-only" with their
     /// own skip shift and minimum match, and were up to 0.22% larger than
@@ -1038,7 +1281,11 @@ mod tests {
             }
             img
         };
-        for img in [runs_win(0), runs_win(1)] {
+        for img in [
+            runs_win(0),
+            runs_win(1),
+            vec![0; 2 * super::LARGE_PNG_BLOCK_LEN],
+        ] {
             let base = zlib(2, &img);
             for effort in 3..=9 {
                 assert!(zlib(effort, &img) == base, "png({effort}) != png(2)");
@@ -1117,9 +1364,7 @@ mod tests {
         }
     }
 
-    /// png(10..=18) take block ends from the input alone
-    /// (`input_block_end`): they are deterministic, strictly increasing and
-    /// end at the input's end, and rungs built on them round-trip.
+    /// PNG lazy efforts share the fixed block boundaries and round-trip.
     #[test]
     fn png_lazy_rungs_share_block_ends() {
         let img = filtered_image(900, 300, 3);
@@ -1127,7 +1372,11 @@ mod tests {
             let mut v = vec![];
             let mut b = 0;
             while b < data.len() {
-                b = crate::compress::block_split::input_block_end(data, b, data.len(), 300_000);
+                b = crate::compress::choose_max_block_end(
+                    b,
+                    data.len(),
+                    crate::compress::PNG_LAZY_BLOCK_LENGTH,
+                );
                 v.push(b);
             }
             v
@@ -1139,18 +1388,20 @@ mod tests {
         for w in e.windows(2) {
             assert!(w[1] > w[0]);
         }
-        for effort in [10, 14, 18] {
+        for effort in [10, 12, 13, 14, 18] {
             let mut out = vec![0u8; Compressor::zlib_compress_bound(img.len())];
-            let n = Compressor::new(CompressionLevel::png(effort))
+            let mut compressor = Compressor::new(CompressionLevel::png(effort));
+            let n = compressor
                 .zlib_compress(&img, &mut out, enough::Unstoppable)
                 .unwrap();
+            assert_eq!(compressor.test_block_ends, e, "png({effort}) block ends");
             let back = miniz_oxide::inflate::decompress_to_vec_zlib(&out[..n]).unwrap();
             assert!(back == img, "png({effort}) roundtrip");
         }
     }
 
     /// png(19..=30) (near-optimal) end their blocks where
-    /// `input_block_end` says, like the lazy rungs, and never lose to their
+    /// `input_block_end` says and never lose to their
     /// own parse by more than the runs-only guard allows: each round-trips.
     #[test]
     fn png_near_optimal_rungs_share_block_ends() {

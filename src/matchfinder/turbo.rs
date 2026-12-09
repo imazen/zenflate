@@ -24,8 +24,8 @@ pub(crate) const TURBO_REQUIRED_NBYTES: u32 = 5;
 /// Number of buckets in the hash table.
 const TURBO_NUM_BUCKETS: usize = 1 << TURBO_HASH_ORDER;
 
-/// Maximum number of hash positions to update during match skips.
-const SKIP_UPDATE_LIMIT: u32 = 3;
+/// Default maximum number of hash positions to update during match skips (`effort 1`).
+pub(crate) const TURBO_DEFAULT_SKIP_LIMIT: u32 = 3;
 
 /// Hash order constant, exported for callers that precompute hashes.
 pub(crate) const TURBO_MATCHFINDER_HASH_ORDER: u32 = TURBO_HASH_ORDER;
@@ -70,7 +70,7 @@ impl TurboMatchfinder {
         nice_len: u32,
         next_hash: &mut u32,
     ) -> (u32, u32) {
-        use crate::fast_bytes::{load_u32_le, prefetch};
+        use crate::fast_bytes::load_u32_le;
 
         debug_assert!(max_len >= TURBO_REQUIRED_NBYTES);
 
@@ -88,10 +88,9 @@ impl TurboMatchfinder {
 
         let hash = *next_hash as usize;
 
-        // Precompute next hash and prefetch
+        // Precompute next hash
         if in_next + 5 <= input.len() {
             *next_hash = lz_hash(load_u32_le(input, in_next + 1), TURBO_HASH_ORDER);
-            prefetch(&self.hash_tab[*next_hash as usize]);
         }
 
         // Load 4 bytes at current position for quick comparison
@@ -118,10 +117,10 @@ impl TurboMatchfinder {
         (best_len, best_offset)
     }
 
-    /// Skip `count` bytes with limited hash updates.
+    /// Skip `count` bytes with up to `skip_update_limit` full hash updates.
     ///
-    /// Only updates up to `SKIP_UPDATE_LIMIT` hash entries spread across
-    /// the skipped region, instead of updating every position.
+    /// When `count <= skip_update_limit`, updates every skipped position;
+    /// otherwise updates start, middle, and end positions only.
     #[inline(always)]
     pub fn skip_bytes(
         &mut self,
@@ -129,9 +128,10 @@ impl TurboMatchfinder {
         in_base_offset: &mut usize,
         in_next: usize,
         count: u32,
+        skip_update_limit: u32,
         next_hash: &mut u32,
     ) {
-        use crate::fast_bytes::{load_u32_le, prefetch};
+        use crate::fast_bytes::load_u32_le;
 
         if count == 0 {
             return;
@@ -150,7 +150,7 @@ impl TurboMatchfinder {
             cur_pos -= MATCHFINDER_WINDOW_SIZE as i32;
         }
 
-        if count <= SKIP_UPDATE_LIMIT {
+        if count <= skip_update_limit {
             // Short skip: update all positions
             let mut hash = *next_hash as usize;
             let mut pos = in_next;
@@ -164,7 +164,6 @@ impl TurboMatchfinder {
                     hash = lz_hash(load_u32_le(input, pos), TURBO_HASH_ORDER) as usize;
                 }
             }
-            prefetch(&self.hash_tab[hash]);
             *next_hash = hash as u32;
         } else {
             // Long skip: update at start, middle, and end only
@@ -190,7 +189,6 @@ impl TurboMatchfinder {
             let after_pos = in_next + count as usize;
             if after_pos + 4 <= in_end {
                 *next_hash = lz_hash(load_u32_le(input, after_pos), TURBO_HASH_ORDER);
-                prefetch(&self.hash_tab[*next_hash as usize]);
             }
         }
     }

@@ -17,9 +17,10 @@
 //! with one `StripCompressor` per worker on any thread pool, and its
 //! compressed size can feed back into the filter choice for that strip.
 //!
-//! A parallel decoder opens each strip with [`StripDecoder::new`] and checks
-//! how it ended: every strip but the last must end at a strip boundary, and
-//! the last must reach the stream's final block and trailer. Then it joins
+//! A parallel decoder opens each strip with
+//! [`StripDecoder::first_strip`] or [`StripDecoder::continuation_strip`] and
+//! checks how it ended: every strip but the last must end at a strip boundary,
+//! and the last must reach the stream's final block and trailer. Then it joins
 //! each strip's [`adler32()`](StripDecoder::adler32) with
 //! [`adler32_combine`](crate::adler32_combine) and compares the result with
 //! the last strip's [`trailer()`](StripDecoder::trailer). When those checks
@@ -28,18 +29,19 @@
 //! ```
 //! # #[cfg(feature = "compress")]
 //! # {
-//! use zenflate::png::StripCompressor;
-//! use zenflate::{CompressionLevel, Decompressor, Unstoppable, adler32, adler32_combine};
+//! use zenflate::png::{StripCompressor, StripKind};
+//! use zenflate::{Adler32Hasher, CompressionLevel, Decompressor, Unstoppable, adler32_combine};
 //!
 //! let strips: [&[u8]; 2] = [&[1u8; 40_000], &[2u8; 40_000]];
 //! let mut c = StripCompressor::new(CompressionLevel::png(4));
 //! let mut z = c.zlib_header().to_vec();
-//! let mut adler = 1;
+//! let mut adler = Adler32Hasher::INITIAL;
 //! for (k, strip) in strips.iter().enumerate() {
 //!     let mut out = vec![0u8; StripCompressor::bound(strip.len())];
-//!     let n = c.compress(strip, k + 1 == strips.len(), &mut out, Unstoppable).unwrap();
+//!     let kind = StripKind::from_is_last(k + 1 == strips.len());
+//!     let n = c.compress(strip, &mut out, kind, Unstoppable).unwrap();
 //!     z.extend_from_slice(&out[..n]);
-//!     adler = adler32_combine(adler, adler32(1, strip), strip.len());
+//!     adler = adler32_combine(adler, Adler32Hasher::hash(strip), strip.len());
 //! }
 //! z.extend_from_slice(&adler.to_be_bytes());
 //!
@@ -53,7 +55,7 @@
 //!
 //! ```
 //! use zenflate::png::StripDecoder;
-//! use zenflate::adler32_combine;
+//! use zenflate::{Adler32Hasher, adler32_combine};
 //! # // Two independent stored strips, with a full-flush marker between them.
 //! # let z = b"\x78\x01\x00\x03\x00\xfc\xffabc\x00\x00\x00\xff\xff\
 //! #           \x01\x03\x00\xfc\xffdef\x08\x1e\x02\x56";
@@ -61,12 +63,16 @@
 //! # let strips = [b"abc", b"def"];
 //! // `starts[k]` is where strip k's DEFLATE data begins in `z` (PNG's iDOT
 //! // chunk records it); the first strip also takes the 2-byte zlib header.
-//! let mut adler = 1;
+//! let mut adler = Adler32Hasher::INITIAL;
 //! let mut trailer = None;
 //! for k in 0..strips.len() {
 //!     let begin = if k == 0 { 0 } else { starts[k] };
 //!     let end = starts.get(k + 1).copied().unwrap_or(z.len());
-//!     let mut d = StripDecoder::new(&z[begin..end], k == 0, 1 << 16);
+//!     let mut d = if k == 0 {
+//!         StripDecoder::first_strip(&z[begin..end])
+//!     } else {
+//!         StripDecoder::continuation_strip(&z[begin..end])
+//!     };
 //!     let mut rows = Vec::new();
 //!     while !d.is_done() {
 //!         let n = {
@@ -102,18 +108,69 @@
 "
 )]
 
-use crate::decompress::streaming::{InputSource, StreamDecompressor};
+use crate::decompress::streaming::{DEFAULT_CAPACITY, InputSource, StreamDecompressor};
 use crate::error::StreamError;
 #[cfg(feature = "compress")]
-use crate::{CompressionError, CompressionLevel, Compressor};
+use crate::{Checkpoint, CheckpointAction, CompressionError, CompressionLevel, Compressor};
 
 #[cfg(all(test, feature = "compress"))]
 mod tests;
 
-/// Compresses independent strips of one PNG zlib stream.
+/// Whether a strip is followed by additional strips in the same zlib stream
+/// or terminates the stream with a `BFINAL = 1` DEFLATE block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StripKind {
+    /// Non-final strip: ends byte-aligned on a block boundary (`00 00 ff ff`
+    /// sync-flush marker for compressed strips), ready to concatenate directly
+    /// before the next strip.
+    NonFinal,
+    /// Final strip of the zlib stream: ends with a `BFINAL = 1` DEFLATE block.
+    /// Append the 4-byte big-endian combined Adler-32 trailer afterwards.
+    Final,
+}
+
+impl StripKind {
+    /// Convert an `is_last` boolean (`true` → [`Final`](Self::Final),
+    /// `false` → [`NonFinal`](Self::NonFinal)).
+    #[must_use]
+    pub const fn from_is_last(is_last: bool) -> Self {
+        if is_last { Self::Final } else { Self::NonFinal }
+    }
+
+    /// Returns `true` for [`Final`](Self::Final) and `false` for
+    /// [`NonFinal`](Self::NonFinal).
+    #[must_use]
+    pub const fn is_final(self) -> bool {
+        matches!(self, Self::Final)
+    }
+}
+
+/// Uncompressed bytes immediately preceding a strip, used as an LZ77 lookback
+/// dictionary (at most the trailing 32 KiB are read).
 ///
-/// Each strip is raw DEFLATE with no zlib header or trailer and no history
-/// from earlier strips. Output does not depend on how many strips this
+/// The history bytes are never emitted in the strip's compressed output or
+/// included in its per-strip Adler-32 checksum.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StripHistory<'a>(pub &'a [u8]);
+
+impl<'a> StripHistory<'a> {
+    /// Wrap the preceding uncompressed bytes as LZ77 strip history.
+    #[must_use]
+    pub const fn new(bytes: &'a [u8]) -> Self {
+        Self(bytes)
+    }
+
+    /// Borrow the underlying history bytes.
+    #[must_use]
+    pub const fn as_bytes(self) -> &'a [u8] {
+        self.0
+    }
+}
+
+/// Compresses strips of one PNG zlib stream.
+///
+/// Each strip is raw DEFLATE with no zlib header or trailer and no hidden
+/// state carried across strips. Output does not depend on how many strips this
 /// compressor has already compressed, so strips can be spread over several
 /// `StripCompressor`s (one per worker) and still produce the same bytes.
 #[cfg(feature = "compress")]
@@ -121,6 +178,7 @@ mod tests;
 pub struct StripCompressor {
     inner: Compressor,
     header: [u8; 2],
+    history_scratch: alloc::vec::Vec<u8>,
 }
 
 #[cfg(feature = "compress")]
@@ -131,7 +189,36 @@ impl StripCompressor {
         Self {
             inner: Compressor::new(level),
             header: crate::compress::zlib_header(level),
+            history_scratch: alloc::vec::Vec::new(),
         }
+    }
+
+    /// Configure a cooperative per-strip time budget.
+    ///
+    /// See [`Compressor::with_time_budget`] for clock selection, check
+    /// granularity, and finalization behavior.
+    #[must_use]
+    pub fn with_time_budget(mut self, budget: crate::TimeBudget) -> Self {
+        self.inner.set_time_budget(Some(budget));
+        self
+    }
+
+    /// Set or clear the cooperative per-strip time budget.
+    pub fn set_time_budget(&mut self, budget: Option<crate::TimeBudget>) {
+        self.inner.set_time_budget(budget);
+    }
+
+    /// Return the configured cooperative time budget, if any.
+    #[must_use]
+    pub fn time_budget(&self) -> Option<&crate::TimeBudget> {
+        self.inner.time_budget()
+    }
+
+    /// Returns `true` if the most recent strip compression finalized early
+    /// because its cooperative time budget expired.
+    #[must_use]
+    pub fn time_budget_expired(&self) -> bool {
+        self.inner.time_budget_expired()
     }
 
     /// The 2-byte zlib header that [`Compressor::zlib_compress`] writes at
@@ -141,11 +228,12 @@ impl StripCompressor {
         self.header
     }
 
-    /// Compress `strip`. With `is_last` false, the output ends byte-aligned
-    /// on a block boundary with no final block (compressed strips end with
-    /// the zlib full-flush marker `00 00 ff ff`). With `is_last` true, it
-    /// ends with the stream's final block. Size `output` with
-    /// [`bound`](Self::bound).
+    /// Compress an independent `strip` (no LZ77 history from earlier strips).
+    ///
+    /// With [`StripKind::NonFinal`], the output ends byte-aligned on a block
+    /// boundary with no final block (compressed strips end with the zlib
+    /// full-flush marker `00 00 ff ff`). With [`StripKind::Final`], it ends
+    /// with the stream's final block. Size `output` with [`bound`](Self::bound).
     ///
     /// # Errors
     ///
@@ -154,44 +242,140 @@ impl StripCompressor {
     pub fn compress(
         &mut self,
         strip: &[u8],
-        is_last: bool,
         output: &mut [u8],
+        kind: StripKind,
         stop: impl enough::Stop,
     ) -> Result<usize, CompressionError> {
         self.inner
-            .deflate_compress_segment(strip, is_last, output, stop)
+            .deflate_compress_segment(strip, kind.is_final(), output, stop)
     }
 
-    /// Compress the strip `input[strip_start..]`, letting matches reach back
-    /// into `input[..strip_start]`: the image bytes just before the strip
-    /// (only the last 32 KiB are used). History can recover matches across
-    /// strip boundaries; encoded size still depends on the input and strip
-    /// layout. These strips decode only
-    /// after the strips before them, so [`StripDecoder`] cannot decode them
-    /// on their own: don't use this for files that carry an `iDOT` table.
+    /// Compress an independent `strip`, invoking `on_checkpoint` after each
+    /// iterative refinement pass and on completion.
     ///
-    /// The output still depends only on `input` and `strip_start`, never on
-    /// which compressor or thread produced the previous strip, so strips can
-    /// be compressed concurrently and in any order. Full-optimal levels
-    /// (efforts above 30) can't use the history and compress the strip
-    /// alone. `is_last`, `output` and errors are as for
-    /// [`compress`](Self::compress); size `output` with
-    /// [`bound`](Self::bound) of the strip's length.
+    /// Inspecting [`Checkpoint`] sizes and counters is O(1) with zero
+    /// serialization overhead. Calling [`Checkpoint::write_deflate_to`] emits
+    /// a strip segment matching [`compress`](Self::compress) (including the
+    /// `00 00 ff ff` sync-flush marker for [`StripKind::NonFinal`]); calling
+    /// [`Checkpoint::write_zlib_to`] or [`Checkpoint::write_zlib_with_adler32`]
+    /// always emits a standalone valid zlib stream (appending an empty final
+    /// stored block for [`StripKind::NonFinal`]).
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if `strip_start > input.len()`.
+    /// [`CompressionError::InsufficientSpace`] if `output` is too small,
+    /// [`CompressionError::Stopped`] if `stop` fires or `on_checkpoint`
+    /// returns [`CheckpointAction::Cancel`]. The compressor stays usable either
+    /// way.
+    pub fn compress_with_checkpoint<F>(
+        &mut self,
+        strip: &[u8],
+        output: &mut [u8],
+        kind: StripKind,
+        stop: impl enough::Stop,
+        on_checkpoint: F,
+    ) -> Result<usize, CompressionError>
+    where
+        F: FnMut(&Checkpoint<'_>) -> CheckpointAction,
+    {
+        self.inner.deflate_compress_segment_with_checkpoint(
+            strip,
+            kind.is_final(),
+            output,
+            stop,
+            on_checkpoint,
+        )
+    }
+
+    /// Compress `strip`, letting LZ77 matches reach back into `history`
+    /// (at most the trailing 32 KiB of `history` are used).
+    ///
+    /// `history` bytes are not encoded into `output`. The output depends only
+    /// on `history` and `strip`, never on prior calls to this compressor, so
+    /// strips can be compressed concurrently on separate workers. Full-optimal
+    /// levels (efforts above 30) cannot use history and compress `strip` alone.
+    ///
+    /// Strips compressed with non-empty history cannot be decoded independently
+    /// without passing the same preceding bytes to
+    /// [`StripDecoder::with_history`]; do not use history for `iDOT` tables
+    /// that require history-free random access. Size `output` with
+    /// [`bound(strip.len())`](Self::bound).
+    ///
+    /// # Errors
+    ///
+    /// [`CompressionError::InsufficientSpace`] if `output` is too small, or
+    /// a stop error from `stop`. The compressor stays usable either way.
     pub fn compress_with_history(
         &mut self,
-        input: &[u8],
-        strip_start: usize,
-        is_last: bool,
+        history: StripHistory<'_>,
+        strip: &[u8],
         output: &mut [u8],
+        kind: StripKind,
         stop: impl enough::Stop,
     ) -> Result<usize, CompressionError> {
-        assert!(strip_start <= input.len(), "strip_start past the input");
-        self.inner
-            .deflate_compress_segment_after(input, strip_start, is_last, output, stop)
+        const WINDOW: usize = 32 * 1024;
+        let tail = &history.0[history.0.len().saturating_sub(WINDOW)..];
+        if tail.is_empty() || self.inner.is_full_optimal() {
+            return self
+                .inner
+                .deflate_compress_segment(strip, kind.is_final(), output, stop);
+        }
+        self.history_scratch.clear();
+        self.history_scratch.reserve(tail.len() + strip.len());
+        self.history_scratch.extend_from_slice(tail);
+        self.history_scratch.extend_from_slice(strip);
+        self.inner.deflate_compress_segment_after(
+            &self.history_scratch,
+            tail.len(),
+            kind.is_final(),
+            output,
+            stop,
+        )
+    }
+
+    /// Checkpoint-enabled variant of
+    /// [`compress_with_history`](Self::compress_with_history).
+    ///
+    /// # Errors
+    ///
+    /// [`CompressionError::InsufficientSpace`] if `output` is too small, or
+    /// [`CompressionError::Stopped`] if `stop` fires or `on_checkpoint`
+    /// returns [`CheckpointAction::Cancel`].
+    pub fn compress_with_history_and_checkpoint<F>(
+        &mut self,
+        history: StripHistory<'_>,
+        strip: &[u8],
+        output: &mut [u8],
+        kind: StripKind,
+        stop: impl enough::Stop,
+        on_checkpoint: F,
+    ) -> Result<usize, CompressionError>
+    where
+        F: FnMut(&Checkpoint<'_>) -> CheckpointAction,
+    {
+        const WINDOW: usize = 32 * 1024;
+        let tail = &history.0[history.0.len().saturating_sub(WINDOW)..];
+        if tail.is_empty() || self.inner.is_full_optimal() {
+            return self.inner.deflate_compress_segment_with_checkpoint(
+                strip,
+                kind.is_final(),
+                output,
+                stop,
+                on_checkpoint,
+            );
+        }
+        self.history_scratch.clear();
+        self.history_scratch.reserve(tail.len() + strip.len());
+        self.history_scratch.extend_from_slice(tail);
+        self.history_scratch.extend_from_slice(strip);
+        self.inner.deflate_compress_segment_after_with_checkpoint(
+            &self.history_scratch,
+            tail.len(),
+            kind.is_final(),
+            output,
+            stop,
+            on_checkpoint,
+        )
     }
 
     /// Upper bound on [`compress`](Self::compress) output for a strip of
@@ -223,22 +407,55 @@ pub struct StripDecoder<S> {
 }
 
 impl<S: InputSource> StripDecoder<S> {
-    /// A decoder for one strip. `first_strip` says whether `source` starts
-    /// with the zlib header. See [`StreamDecompressor::deflate`] for the
-    /// meaning of `capacity`.
+    /// Open the first strip of a PNG zlib stream (`source` starts with the
+    /// 2-byte zlib header).
+    ///
+    /// Uses [`DEFAULT_CAPACITY`] for the output buffer; call
+    /// [`with_capacity`](Self::with_capacity) to override.
+    pub fn first_strip(source: S) -> Self {
+        let inner = StreamDecompressor::zlib(source, DEFAULT_CAPACITY)
+            .with_checksum(crate::ChecksumPolicy::Report)
+            .with_segment_end(true);
+        Self { inner }
+    }
+
+    /// Open a continuation strip of a PNG zlib stream (`source` starts at a
+    /// raw DEFLATE block header after a strip boundary; if this is the final
+    /// strip, `source` ends with the 4-byte big-endian Adler-32 trailer).
+    ///
+    /// Uses [`DEFAULT_CAPACITY`] for the output buffer; call
+    /// [`with_capacity`](Self::with_capacity) to override, or
+    /// [`with_history`](Self::with_history) if the strip was encoded with
+    /// `StripCompressor::compress_with_history`.
+    pub fn continuation_strip(source: S) -> Self {
+        let inner =
+            StreamDecompressor::zlib_continuation(source, DEFAULT_CAPACITY).with_segment_end(true);
+        Self { inner }
+    }
+
+    /// Override the output buffer capacity (in bytes) before decoding starts.
     ///
     /// # Panics
     ///
     /// Panics if `capacity` is 0.
-    pub fn new(source: S, first_strip: bool, capacity: usize) -> Self {
-        let inner = if first_strip {
-            StreamDecompressor::zlib(source, capacity).with_checksum(crate::ChecksumPolicy::Report)
-        } else {
-            StreamDecompressor::zlib_continuation(source, capacity)
-        };
-        Self {
-            inner: inner.with_segment_end(true),
-        }
+    #[must_use]
+    pub fn with_capacity(mut self, capacity: usize) -> Self {
+        self.inner = self.inner.with_capacity(capacity);
+        self
+    }
+
+    /// Seed up to 32 KiB of uncompressed LZ77 lookback history from the
+    /// preceding strip before decoding starts.
+    ///
+    /// History bytes are never emitted to [`peek`](Self::peek) and are
+    /// excluded from [`adler32`](Self::adler32) and
+    /// [`output_written`](Self::output_written). Without `with_history`,
+    /// back-references before this strip's start return
+    /// [`DecompressionError::BadData`](crate::DecompressionError::BadData).
+    #[must_use]
+    pub fn with_history(mut self, history: StripHistory<'_>) -> Self {
+        self.inner = self.inner.with_dictionary(history.0);
+        self
     }
 
     /// Decode more output; see [`StreamDecompressor::fill`].
@@ -249,6 +466,17 @@ impl<S: InputSource> StripDecoder<S> {
     /// decoded on its own.
     pub fn fill(&mut self) -> Result<&[u8], StreamError<S::Error>> {
         self.inner.fill()
+    }
+
+    /// Decode more output while reporting decompressed bytes and checking
+    /// cancellation through a [`how_far::Pulse`].
+    ///
+    /// See [`StreamDecompressor::fill_with_pulse`].
+    pub fn fill_with_pulse(
+        &mut self,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<&[u8], StreamError<S::Error>> {
+        self.inner.fill_with_pulse(pulse)
     }
 
     /// Decoded output not yet consumed; see [`StreamDecompressor::peek`].
@@ -289,6 +517,20 @@ impl<S: InputSource> StripDecoder<S> {
     /// [`adler32_combine`](crate::adler32_combine).
     pub fn adler32(&mut self) -> u32 {
         self.inner.running_checksum()
+    }
+
+    /// Total compressed input bytes consumed from the source up to the current
+    /// decoder position.
+    #[must_use]
+    pub fn input_consumed(&self) -> u64 {
+        self.inner.input_consumed()
+    }
+
+    /// Total decompressed output bytes produced for this strip so far
+    /// (excluding any history supplied via [`with_history`](Self::with_history)).
+    #[must_use]
+    pub fn output_written(&self) -> u64 {
+        self.inner.output_written()
     }
 
     /// Consume the decoder and return its input source.

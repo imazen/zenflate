@@ -19,15 +19,16 @@ struct Thing<'a> {
     lists: [List; 15],
 }
 
+#[repr(C)]
 struct Node {
     weight: usize,
-    count: usize,
+    count: u32,
     tail: u32, // Index into nodes Vec. NONE = no tail.
 }
 
 struct Leaf {
-    weight: usize,
-    count: usize,
+    weight: u32,
+    count: u32,
 }
 
 impl PartialEq for Leaf {
@@ -58,6 +59,12 @@ struct List {
 pub(crate) struct HuffmanScratch {
     leaves: Vec<Leaf>,
     nodes: Vec<Node>,
+}
+
+impl Clone for HuffmanScratch {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
 }
 
 impl HuffmanScratch {
@@ -91,8 +98,8 @@ pub(crate) fn length_limited_code_lengths(
     for (i, &freq) in frequencies.iter().enumerate() {
         if freq != 0 {
             scratch.leaves.push(Leaf {
-                weight: freq as usize,
-                count: i,
+                weight: freq,
+                count: i as u32,
             });
         }
     }
@@ -102,7 +109,7 @@ pub(crate) fn length_limited_code_lengths(
     // Short circuit some special cases
     if num_symbols <= 2 {
         for i in 0..num_symbols {
-            bit_lengths[scratch.leaves[i].count] = 1;
+            bit_lengths[scratch.leaves[i].count as usize] = 1;
         }
         return;
     }
@@ -120,12 +127,12 @@ pub(crate) fn length_limited_code_lengths(
         .reserve(capacity.saturating_sub(scratch.nodes.capacity()));
 
     scratch.nodes.push(Node {
-        weight: scratch.leaves[0].weight,
+        weight: scratch.leaves[0].weight as usize,
         count: 1,
         tail: NONE,
     });
     scratch.nodes.push(Node {
-        weight: scratch.leaves[1].weight,
+        weight: scratch.leaves[1].weight as usize,
         count: 2,
         tail: NONE,
     });
@@ -155,7 +162,7 @@ pub(crate) fn length_limited_code_lengths(
 
 impl Thing<'_> {
     fn boundary_pm(&mut self, index: usize) {
-        let num_symbols = self.leaves.len();
+        let num_symbols = self.leaves.len() as u32;
 
         let last_count = self.nodes[self.lists[index].lookahead1 as usize].count;
 
@@ -170,7 +177,7 @@ impl Thing<'_> {
             let tail = self.nodes[self.lists[index].lookahead0 as usize].tail;
             let idx = self.nodes.len() as u32;
             self.nodes.push(Node {
-                weight: self.leaves[last_count].weight,
+                weight: self.leaves[last_count as usize].weight as usize,
                 count: last_count + 1,
                 tail,
             });
@@ -182,12 +189,14 @@ impl Thing<'_> {
                     + self.nodes[previous_list.lookahead1 as usize].weight
             };
 
-            if last_count < num_symbols && weight_sum > self.leaves[last_count].weight {
+            if last_count < num_symbols
+                && weight_sum > self.leaves[last_count as usize].weight as usize
+            {
                 // New leaf inserted in list, so count is incremented.
                 let tail = self.nodes[self.lists[index].lookahead0 as usize].tail;
                 let idx = self.nodes.len() as u32;
                 self.nodes.push(Node {
-                    weight: self.leaves[last_count].weight,
+                    weight: self.leaves[last_count as usize].weight as usize,
                     count: last_count + 1,
                     tail,
                 });
@@ -210,7 +219,7 @@ impl Thing<'_> {
     }
 
     fn boundary_pm_final(&mut self, index: usize) {
-        let num_symbols = self.leaves.len();
+        let num_symbols = self.leaves.len() as u32;
 
         // Count of last chain of list.
         let last_count = self.nodes[self.lists[index].lookahead1 as usize].count;
@@ -221,7 +230,8 @@ impl Thing<'_> {
                 + self.nodes[previous_list.lookahead1 as usize].weight
         };
 
-        if last_count < num_symbols && weight_sum > self.leaves[last_count].weight {
+        if last_count < num_symbols && weight_sum > self.leaves[last_count as usize].weight as usize
+        {
             let tail = self.nodes[self.lists[index].lookahead1 as usize].tail;
             let idx = self.nodes.len() as u32;
             self.nodes.push(Node {
@@ -245,13 +255,13 @@ impl Thing<'_> {
         let mut node_idx = self.lists[max_bits - 1].lookahead1 as usize;
 
         end -= 1;
-        counts[end] = self.nodes[node_idx].count;
+        counts[end] = self.nodes[node_idx].count as usize;
 
         let mut tail = self.nodes[node_idx].tail;
         while tail != NONE {
             end -= 1;
             node_idx = tail as usize;
-            counts[end] = self.nodes[node_idx].count;
+            counts[end] = self.nodes[node_idx].count as usize;
             tail = self.nodes[node_idx].tail;
         }
 
@@ -259,7 +269,7 @@ impl Thing<'_> {
 
         while ptr >= end {
             while val > counts[ptr - 1] {
-                bit_lengths[self.leaves[val - 1].count] = value;
+                bit_lengths[self.leaves[val - 1].count as usize] = value;
                 val -= 1;
             }
             ptr -= 1;

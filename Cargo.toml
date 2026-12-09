@@ -1,6 +1,6 @@
 [package]
 name = "zenflate"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Pure Rust DEFLATE/zlib/gzip compression and decompression"
@@ -22,6 +22,8 @@ exclude = [
     ".zenbench/",
     "copter-report/",
     "Cross.toml",
+    "assets/",
+    "codecov.yml",
     "Cargo.toml.original.txt",
     "Dockerfile",
     "justfile",
@@ -41,19 +43,16 @@ exclude = [
 scan = []
 default = ["std", "simd", "avx512", "threads", "compress"]
 std = ["alloc", "archmage?/std"]
-alloc = []
-## Compression support (Compressor, CompressionLevel, CompressorSnapshot).
+alloc = ["enough/alloc", "dep:how-far"]
+## Compression support (Compressor, CompressionLevel, CompressorSnapshot, TimeBudget).
 ## Decompression and checksums are always available; disable this feature
 ## for a decode-only build.
 compress = ["alloc"]
-## Runtime-dispatched SIMD (checksums, matchfinder multiversioning) via
-## archmage. Disable for scalar-only paths and a smaller dependency tree
-## (drops the proc-macro chain).
-simd = ["dep:archmage"]
+## Runtime-dispatched SIMD for checksums, matchfinders, and near-optimal parsing.
+## Disable for scalar-only paths and a smaller dependency tree.
+simd = ["dep:archmage", "dep:magetypes"]
 ## Wider AVX-512 checksum paths (implies simd).
 avx512 = ["simd", "archmage/avx512"]
-## Deprecated since 0.5.0. Omit this feature to use the safe code paths.
-unchecked = []
 ## Enable `gzip_compress_parallel` and threaded tests.
 ## Disable for wasm32 runtimes without thread support.
 threads = ["std", "compress"]
@@ -61,6 +60,8 @@ threads = ["std", "compress"]
 [dependencies]
 archmage = { version = "0.9.33", default-features = false, features = ["macros"], optional = true }
 enough = { version = "0.4.5", default-features = false }
+how-far = { version = "0.1.0", default-features = false, optional = true }
+magetypes = { version = "0.9.33", default-features = false, optional = true }
 
 
 [dev-dependencies]
@@ -82,9 +83,13 @@ zenbench = { version = "0.1.12", default-features = false, features = ["alloc-pr
 # measurement of the SIMD path. Feature unification keeps this to test/bench
 # builds, so consumers are unaffected.
 archmage = { version = "0.9.33", features = ["testable_dispatch"] }
-libdeflater = "1.26.1"
-flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
-zlib-rs = "0.6.8"
+# Pin the C comparison oracle and its -sys crate together at 1.26.1:
+# libdeflate-sys 1.27.0 requires C11 atomics on MSVC (breaking Windows CI)
+# and BMI2 inlining flags rejected by the cross i686 GCC 5 toolchain.
+libdeflater = "=1.26.1"
+libdeflate-sys = "=1.26.1"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+zlib-rs = "0.6.9"
 libflate = "2.3.2"
 yazi = "0.2.1"
 zune-inflate = "0.2.54"
@@ -92,6 +97,9 @@ zopfli = "0.8.3"
 
 [profile.release]
 debug = true
+
+[profile.test]
+opt-level = 2
 
 # The fuzz_api checks it replays call `gzip_compress_parallel`.
 [[test]]

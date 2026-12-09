@@ -24,7 +24,7 @@
 //! Sample count per class via IMG_PER_CLASS (default 3). Each image is center-cropped
 //! to at most ~1.5 MP to bound wall time; the cropped size is reported.
 //!
-//! Run: `cargo run --release --features unchecked --example image_deflate_corpus`
+//! Run: `cargo run --release --example image_deflate_corpus`
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -297,9 +297,8 @@ fn main() {
     let levels = [6u32, 12u32]; // L12 vs zlib-rs's clamped L9 = matched max effort
 
     println!(
-        "image-DEFLATE corpus: zenflate {} (unchecked={}) vs zlib-rs 0.6",
-        env!("CARGO_PKG_VERSION"),
-        cfg!(feature = "unchecked")
+        "image-DEFLATE corpus: zenflate {} vs zlib-rs 0.6",
+        env!("CARGO_PKG_VERSION")
     );
     println!(
         "corpus: {corpus}  (per-class={per_class}, center-crop ≤{} MP)",

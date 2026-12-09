@@ -362,15 +362,14 @@ pub(crate) fn canonical_codewords(
 /// Build an optimal length-limited canonical Huffman code using Katajainen's
 /// bounded package merge algorithm.
 ///
-/// Given symbol frequencies, produces codewords and codeword lengths that are
-/// provably optimal (minimum weighted path length) subject to the max length constraint.
+/// Given symbol frequencies, produces codeword lengths that are provably
+/// optimal (minimum weighted path length) subject to the max length constraint.
 /// Uses `scratch` to avoid repeated allocations.
-pub(crate) fn make_huffman_code_optimal(
+pub(crate) fn make_huffman_lengths_optimal(
     num_syms: usize,
     max_codeword_len: u32,
     freqs: &[u32],
     lens: &mut [u8],
-    codewords: &mut [u32],
     scratch: &mut super::katajainen::HuffmanScratch,
 ) {
     // Compute optimal code lengths via bounded package merge.
@@ -393,22 +392,26 @@ pub(crate) fn make_huffman_code_optimal(
         };
         let nonzero_idx = if sym != 0 { sym } else { 1 };
 
-        // Zero everything first
-        for cw in codewords[..num_syms].iter_mut() {
-            *cw = 0;
-        }
         for l in lens[..num_syms].iter_mut() {
             *l = 0;
         }
-
-        codewords[0] = 0;
         lens[0] = 1;
-        codewords[nonzero_idx] = 1;
         lens[nonzero_idx] = 1;
-        return;
     }
+}
 
-    // Generate canonical codewords from the optimal lengths.
+pub(crate) fn make_huffman_code_optimal(
+    num_syms: usize,
+    max_codeword_len: u32,
+    freqs: &[u32],
+    lens: &mut [u8],
+    codewords: &mut [u32],
+    scratch: &mut super::katajainen::HuffmanScratch,
+) {
+    make_huffman_lengths_optimal(num_syms, max_codeword_len, freqs, lens, scratch);
+
+    // Generate canonical codewords from the optimal lengths. This also produces
+    // the same two one-bit codewords as the former 0-1-symbol special case.
     canonical_codewords(num_syms, lens, codewords, max_codeword_len);
 }
 
@@ -557,6 +560,71 @@ pub fn optimize_huffman_for_rle_zop(counts: &mut [u32]) {
             let sum: u64 = counts[start..i].iter().map(|&c| c as u64).sum();
             let avg = sum.div_ceil(run_len as u64) as u32;
             counts[start..i].fill(avg);
+        }
+    }
+}
+
+/// Upstream Zopfli `OptimizeHuffmanForRle` histogram smoothing.
+///
+/// Protects existing zero runs (`>= 5`) and non-zero runs (`>= 7`), then
+/// collapses strides of `>= 4` (or `>= 3` all-zero) counts within `< 4` of a
+/// 4-element lookahead average — bridging sparse zero/low-count symbols into
+/// uniform RLE-16 code-length runs.
+pub(crate) fn optimize_huffman_for_rle_zopfli(counts: &mut [u32]) {
+    let mut length = counts.len();
+    while length > 0 && counts[length - 1] == 0 {
+        length -= 1;
+    }
+    if length == 0 {
+        return;
+    }
+
+    let mut good_for_rle = [false; DEFLATE_MAX_NUM_SYMS as usize];
+    let mut symbol = counts[0];
+    let mut stride = 0usize;
+    for (i, &count) in counts.iter().enumerate().take(length) {
+        if count == symbol {
+            stride += 1;
+        } else {
+            if (symbol == 0 && stride >= 5) || (symbol != 0 && stride >= 7) {
+                good_for_rle[i - stride..i].fill(true);
+            }
+            stride = 1;
+            symbol = count;
+        }
+    }
+
+    stride = 0;
+    let mut limit = u64::from(counts[0]);
+    let mut sum = 0u64;
+    for i in 0..=length {
+        if i == length || good_for_rle[i] || u64::from(counts[i]).abs_diff(limit) >= 4 {
+            if stride >= 4 || (stride >= 3 && sum == 0) {
+                let count = if sum == 0 {
+                    0
+                } else {
+                    ((sum + (stride as u64) / 2) / (stride as u64)).max(1) as u32
+                };
+                counts[i - stride..i].fill(count);
+            }
+            stride = 0;
+            sum = 0;
+            if length > 2 && i + 3 < length {
+                limit = (u64::from(counts[i])
+                    + u64::from(counts[i + 1])
+                    + u64::from(counts[i + 2])
+                    + u64::from(counts[i + 3])
+                    + 2)
+                    / 4;
+            } else if i < length {
+                limit = u64::from(counts[i]);
+            } else {
+                limit = 0;
+            }
+        }
+        stride += 1;
+        if i != length {
+            sum += u64::from(counts[i]);
         }
     }
 }
@@ -757,5 +825,15 @@ mod tests {
         optimize_huffman_for_rle_zop(&mut counts);
         // The first 3 are a run too short to smooth, the 100 breaks the chain
         assert_eq!(counts[..4], original[..4]);
+    }
+
+    #[test]
+    fn test_optimize_huffman_for_rle_zopfli_bridges_sparse_zeros() {
+        // Sparse low-count literal histogram: authentic Zopfli RLE bridges
+        // short zero gaps into a uniform non-zero run while leaving trailing zeros.
+        let mut counts = [1, 0, 2, 0, 1, 2, 0, 0];
+        optimize_huffman_for_rle_zopfli(&mut counts);
+        assert_eq!(counts[..6], [1, 1, 1, 1, 1, 1]);
+        assert_eq!(counts[6..], [0, 0]);
     }
 }

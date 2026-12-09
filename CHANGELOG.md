@@ -1,10 +1,135 @@
 # Changelog
 
+[![commits since latest release](https://img.shields.io/github/commits-since/imazen/zenflate/latest?style=flat-square)](https://github.com/imazen/zenflate/releases)
+
 ## [Unreleased]
 
 ### QUEUED BREAKING CHANGES
 
 (none)
+
+## [0.6.0] - 2026-12-09
+
+### Breaking changes
+
+- **`png::StripCompressor` & `png::StripDecoder` type-safe framing:**
+  - Added [`png::StripKind`] (`NonFinal`, `Final`, with `from_is_last` / `is_final`) and [`png::StripHistory<'_>`] (`new` / `as_bytes`).
+  - Changed `StripCompressor::compress` / `compress_with_checkpoint` to take `(strip, output, kind: StripKind, stop, ...)` (replacing the positional `bool` between `strip` and `output`).
+  - Changed `StripCompressor::compress_with_history` / `compress_with_history_and_checkpoint` to take `(history: StripHistory<'_>, strip, output, kind: StripKind, stop, ...)` (replacing the single concatenated slice + `strip_start: usize` + `bool`).
+  - Replaced `StripDecoder::new(source, is_first, capacity)` with explicit constructors `StripDecoder::first_strip(source)` and `StripDecoder::continuation_strip(source)`, plus builder methods `.with_capacity(usize)` (default 64 KiB, lazily allocated) and `.with_history(StripHistory<'_>)` for independent decoding of primed continuation strips.
+- **`Adler32Hasher` twin symmetry with `Crc32Hasher`:**
+  - Renamed `Adler32Hasher::{write, finish, from_checksum}` to `update`, `finalize`, and `new_with_initial`, and added `Adler32Hasher::hash(&[u8]) -> u32` and `INITIAL = 1` (plus `Crc32Hasher::INITIAL = 0`). The `core::hash::Hasher` trait implementation is unchanged.
+- **Remove the deprecated no-op `unchecked` Cargo feature** (all builds unconditionally forbid unsafe code).
+
+### Added
+
+- Add `StreamDecompressor::{input_consumed, output_written}` and matching `png::StripDecoder::{input_consumed, output_written}` exact byte accounting (preserving unread post-footer bytes on concatenated streams).
+- Add `png::StripDecoder::with_history(StripHistory<'_>)` so primed continuation strips from `StripCompressor::compress_with_history` can be decoded independently while keeping `adler32()` and `output_written()` scoped to the strip itself.
+- Add `CompressionLevel::from_effort(u32)` as an explicit alias for `CompressionLevel::new(u32)`.
+
+- Add cooperative `TimeBudget` (`Compressor::with_time_budget`,
+  `set_time_budget`, `time_budget_expired`, and `png::StripCompressor`
+  equivalents) with native `Instant` and custom `no_std`/WASM monotonic clock
+  support. On expiry, compression finalizes the best complete stream built so
+  far within documented compress bounds and wrapper checksums.
+- Integrate `how-far` (`0.1.0`, gated on `alloc` so pure `no_std` builds keep a
+  single dependency `enough`): add `*_with_pulse` bounded progress methods on
+  `Compressor` (raw DEFLATE, zlib, gzip, parallel gzip), `Decompressor`,
+  `StreamDecompressor::fill_with_pulse`, `png::StripDecoder::fill_with_pulse`,
+  and count-only `deflate_scan_with_pulse` / `zlib_scan_with_pulse`.
+- Implement `enough::AsStopReason` on `CompressionError`, `DecompressionError`,
+  `StreamError`, and `ScanError`.
+- Add zero-overhead-when-unused lazy progressive checkpoint callbacks
+  (`Checkpoint`, `CheckpointAction`) on `Compressor`
+  (`{deflate,zlib,gzip}_compress_with_checkpoint`) and `png::StripCompressor`
+  (`compress_with_checkpoint`, `compress_with_history_and_checkpoint`),
+  offering O(1) size/stagnation inspection (`deflate_bytes`, `zlib_bytes`,
+  `gzip_bytes`, `exact_bits`, `improved`, `stagnant_passes`), on-demand
+  serialization (`write_deflate_to`, `write_zlib_to`, `write_zlib_with_adler32`,
+  `write_gzip_to`), and bit-exact early finalization (`Finish`) or pruning
+  (`Cancel`) for parallel PNG filter co-optimization.
+
+### Changed
+
+- All builds now unconditionally forbid unsafe code.
+- Make `Turbo` efforts `1..=4` progressive via distinct skip-update limits
+  (`3/8/16/48`) instead of producing identical output across `e1..=4`.
+- Separate byte-identical `CompressionLevel::libdeflate(10..=12)` from native
+  `NearOptimal` (`e23..=30` and `png(19..=30)`), adding multi-trajectory DP
+  refinement scored by exact dynamic/static/stored block bits.
+- Upgrade `FullOptimal` (`e31..=200` and `png(31..=200)`) with a unified smooth
+  iteration ramp (`3` at `e31` → `15` at `e43` → `184` at `e200`), authentic
+  upstream Zopfli RLE histogram smoothing across sparse zero counts, a
+  dual-scored standard Zopfli search trajectory paired with expanded 32-combo
+  precode/multi-strategy Huffman selection, 8-combo auto-type block splitting,
+  small-block fixed-Huffman DP re-optimization, and a runs-only guard.
+- Reduce full-optimal encode time in the match-cost loop, memory-bounded match
+  cache, and Huffman header search while preserving parse costs and tie order.
+- Speed up distance decoding for large whole-buffer inputs on Apple Silicon.
+- Reduce distance extra-bit decoding work in the large AVX-512 inflate path.
+- Reduce first-call allocation and speed up greedy and lazy compression
+  on x86-64 and Apple Silicon, especially for inputs up to one DEFLATE
+  window. Large-input greedy encodes batch parsing and defer distance and
+  block-split tallies. Lazy searches reuse allocated hash chains and skip
+  rejected candidates in groups.
+- Speed up long libdeflate-compatible level 5 encodes on x86-64 using
+  packed hash chains when the input has few repeated words.
+- Remove unused block-split counts from incremental hash-chain compression,
+  including the path used to evaluate PNG row filters.
+- Speed up near-optimal compression with reusable parse costs and literal
+  histograms, bounded binary-tree searches, and a SIMD match-cost reduction
+  when `simd` is enabled. The SIMD implementation uses `magetypes`.
+- Speed up whole-buffer decompression by overlapping symbol lookup and
+  refill, and decoding eligible literal and length pairs in one lookup.
+- Fill repeated-byte runs and copy long non-overlapping matches in bulk
+  when decompressing, reducing CPU time on run-heavy PNG streams.
+- Fill short repeated-byte runs with fixed-size stores in the x86-64
+  and AArch64 whole-buffer decoders.
+- Copy three-byte repeats in larger chunks in the whole-buffer decoder.
+- Decode eligible 258-byte repeated runs in one Huffman lookup in the
+  AVX-512 whole-buffer decoder.
+- Use 16-byte match copies for whole-buffer decompression starting at
+  24 MiB of compressed input on x86-64 and 30 MiB on AArch64.
+- Reduce CPU time spent refilling the inflate bit buffer on x86-64.
+- Avoid unnecessary bit-buffer refills for direct match offsets in the
+  large-buffer AVX-512 decoder.
+- Track the remaining compressed slice during large whole-buffer
+  decompression to reduce refill overhead on x86-64.
+- Reduce matchfinder overhead when skipping positions after an accepted
+  match. Restore interleaved literal histogram updates in PNG compression.
+- Record literal runs once per match in the lazy parser, reducing writes
+  while encoding PNG scanlines.
+- Reuse literal frequencies when comparing PNG parses on literal-heavy
+  blocks. Match selection and compressed output stay the same.
+- Size the runs-only comparison buffer to the PNG blocks that use it,
+  reducing scratch memory for short inputs and fresh compressors.
+- Reduce encoding time at PNG effort 9 and the lazy PNG efforts by spacing
+  out runs-only comparisons after repeated losses. Some inputs produce
+  slightly larger DEFLATE streams.
+- Speed up PNG hash searches by folding the key shift into the hash
+  multiplier. The hash buckets and encoded output are unchanged.
+- Speed up `png(12)` on x86-64 by using packed hash-chain links for
+  deeper searches on filtered scanlines.
+- Speed up PNG block splitting by scanning repeated bytes one word at a time.
+- Limit lazy lookahead to four candidates at `png(10)` and `png(11)`.
+  This reduces encoding CPU and can produce slightly larger streams.
+- Reduce search depth and lookahead work at `png(12)` for faster encoding.
+  Some images produce slightly larger streams.
+- Use fixed 128 KiB blocks at PNG efforts 10–18 to reduce encoding CPU.
+  Compressed size can change with the new block boundaries.
+- Use 256 KiB blocks for run-heavy PNG data at efforts 2–9 to reduce
+  Huffman table overhead. Each effort uses the same block boundaries.
+- Allocate sequence storage for PNG efforts 2–9 when the input size
+  and block length are known.
+- Reduce search depth and lookahead work at `png(13)`. This speeds up
+  encoding and can produce slightly larger streams.
+- Speed up run-heavy `png(10)` and `png(11)` on x86-64 and Apple Silicon by
+  batching history updates for long repeated-byte matches.
+- Sample additional parts of filtered PNG data to recognize run-heavy
+  inputs at `png(10)` and `png(11)`.
+- Batch hash-chain updates for long repeated-byte matches in run-heavy
+  `png(12)` and `png(13)` encodes on x86-64 and Apple Silicon.
+  Write these hash-chain entries in pairs on x86-64.
 
 ## [0.5.0] - 2026-12-04
 

@@ -253,12 +253,13 @@ pub fn check(input: &Input) {
                 let last = k + 1 == ends.len();
                 let bound = zenflate::png::StripCompressor::bound(seg.len());
                 let mut out = vec![0u8; bound];
+                let kind = zenflate::png::StripKind::from_is_last(last);
                 let n = reused
-                    .compress(seg, last, &mut out, Unstoppable)
+                    .compress(seg, &mut out, kind, Unstoppable)
                     .unwrap_or_else(|e| panic!("{name}: segment {k}: {e:?}"));
                 let mut fresh = vec![0u8; bound];
                 let m = zenflate::png::StripCompressor::new(level)
-                    .compress(seg, last, &mut fresh, Unstoppable)
+                    .compress(seg, &mut fresh, kind, Unstoppable)
                     .unwrap();
                 assert!(
                     out[..n] == fresh[..m],
@@ -277,7 +278,12 @@ pub fn check(input: &Input) {
             let mut adler = 1;
             let mut trailer = None;
             for (k, (&cend, &dend)) in cuts.iter().zip(&ends).enumerate() {
-                let mut d = zenflate::png::StripDecoder::new(&z[prev..cend], k == 0, 1 << 12);
+                let mut d = if k == 0 {
+                    zenflate::png::StripDecoder::first_strip(&z[prev..cend])
+                } else {
+                    zenflate::png::StripDecoder::continuation_strip(&z[prev..cend])
+                }
+                .with_capacity(1 << 12);
                 let mut got = Vec::new();
                 while !d.is_done() {
                     let o = d

@@ -31,13 +31,13 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      # Miri targets zenflate's unchecked pointer accesses. Native CI retains
-      # the full safe/unchecked suites, C oracles, large inputs and conformance.
+      # Miri checks focused memory-access cases in scalar mode.
+      # Native CI covers the full test suites, C oracles, and large inputs.
       # Disable SIMD here: CPU dispatch and intrinsics are checked by native
       # tier tests; these bounded interpreter tests exercise scalar memory access.
-      - name: Bounded unchecked memory checks
+      - name: Bounded memory checks
         run: |
-          cargo miri test --no-default-features --features std,compress,unchecked --lib miri_tests:: -- --nocapture
+          cargo miri test --no-default-features --features std,compress --lib miri_tests:: -- --nocapture
 
       - name: Dynamic-header regression
-        run: cargo miri test --no-default-features --features std,compress,unchecked --lib dynamic_header_with_every_precode_symbol_decodes
+        run: cargo miri test --no-default-features --features std,compress --lib dynamic_header_with_every_precode_symbol_decodes

@@ -863,7 +863,7 @@ fn adler32_chunk_scalar(s1: &mut u32, s2: &mut u32, data: &[u8]) {
     *s2 %= DIVISOR;
 }
 
-/// Builder-style Adler-32 hasher — drop-in replacement for `simd_adler32::Adler32`.
+/// Builder-style Adler-32 hasher matching [`Crc32Hasher`](crate::Crc32Hasher).
 ///
 /// Wraps the SIMD-accelerated [`adler32`] function in a struct that tracks
 /// running state and byte count (for [`combine`](Adler32Hasher::combine)).
@@ -872,9 +872,9 @@ fn adler32_chunk_scalar(s1: &mut u32, s2: &mut u32, data: &[u8]) {
 /// use zenflate::Adler32Hasher;
 ///
 /// let mut h = Adler32Hasher::new();
-/// h.write(b"Hello");
-/// h.write(b" World");
-/// assert_eq!(h.finish(), zenflate::adler32(1, b"Hello World"));
+/// h.update(b"Hello");
+/// h.update(b" World");
+/// assert_eq!(h.finalize(), Adler32Hasher::hash(b"Hello World"));
 /// ```
 #[derive(Clone, Debug)]
 pub struct Adler32Hasher {
@@ -883,37 +883,46 @@ pub struct Adler32Hasher {
 }
 
 impl Adler32Hasher {
-    /// Create a new hasher with the standard initial value (1).
+    /// Standard initial Adler-32 seed value (`1`).
+    pub const INITIAL: u32 = 1;
+
+    /// Create a new hasher with the standard initial value (`1`).
     pub fn new() -> Self {
         Self {
-            checksum: 1,
+            checksum: Self::INITIAL,
             amount: 0,
         }
     }
 
-    /// Create a hasher seeded with a pre-existing checksum.
-    pub fn from_checksum(checksum: u32) -> Self {
+    /// Create a hasher seeded with a pre-existing Adler-32 checksum.
+    pub fn new_with_initial(initial: u32) -> Self {
         Self {
-            checksum,
+            checksum: initial,
             amount: 0,
         }
+    }
+
+    /// One-shot Adler-32 with the standard initial seed (`1`).
+    #[must_use]
+    pub fn hash(data: &[u8]) -> u32 {
+        adler32(Self::INITIAL, data)
     }
 
     /// Feed data into the running checksum.
-    pub fn write(&mut self, data: &[u8]) {
+    pub fn update(&mut self, data: &[u8]) {
         self.checksum = adler32(self.checksum, data);
         self.amount += data.len() as u64;
     }
 
     /// Return the current checksum (non-consuming).
     #[must_use]
-    pub fn finish(&self) -> u32 {
+    pub fn finalize(&self) -> u32 {
         self.checksum
     }
 
     /// Reset to the initial state.
     pub fn reset(&mut self) {
-        self.checksum = 1;
+        self.checksum = Self::INITIAL;
         self.amount = 0;
     }
 
@@ -944,7 +953,7 @@ impl core::hash::Hasher for Adler32Hasher {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        Adler32Hasher::write(self, bytes);
+        self.update(bytes);
     }
 }
 
@@ -983,46 +992,50 @@ mod tests {
     }
 
     #[test]
-    fn hasher_new_write_finish() {
+    fn hasher_new_update_finalize() {
         let mut h = Adler32Hasher::new();
-        h.write(b"Hello");
-        h.write(b" World");
-        assert_eq!(h.finish(), adler32(1, b"Hello World"));
+        h.update(b"Hello");
+        h.update(b" World");
+        assert_eq!(h.finalize(), Adler32Hasher::hash(b"Hello World"));
+        assert_eq!(
+            h.finalize(),
+            adler32(Adler32Hasher::INITIAL, b"Hello World")
+        );
         assert_eq!(h.amount(), 11);
     }
 
     #[test]
     fn hasher_default() {
         let h = Adler32Hasher::default();
-        assert_eq!(h.finish(), 1);
+        assert_eq!(h.finalize(), Adler32Hasher::INITIAL);
         assert_eq!(h.amount(), 0);
     }
 
     #[test]
-    fn hasher_from_checksum() {
-        let partial = adler32(1, b"Hello");
-        let mut h = Adler32Hasher::from_checksum(partial);
-        h.write(b" World");
-        assert_eq!(h.finish(), adler32(1, b"Hello World"));
+    fn hasher_new_with_initial() {
+        let partial = adler32(Adler32Hasher::INITIAL, b"Hello");
+        let mut h = Adler32Hasher::new_with_initial(partial);
+        h.update(b" World");
+        assert_eq!(h.finalize(), Adler32Hasher::hash(b"Hello World"));
     }
 
     #[test]
     fn hasher_reset() {
         let mut h = Adler32Hasher::new();
-        h.write(b"data");
+        h.update(b"data");
         h.reset();
-        assert_eq!(h.finish(), 1);
+        assert_eq!(h.finalize(), Adler32Hasher::INITIAL);
         assert_eq!(h.amount(), 0);
     }
 
     #[test]
     fn hasher_combine() {
         let mut h1 = Adler32Hasher::new();
-        h1.write(b"Hello, ");
+        h1.update(b"Hello, ");
         let mut h2 = Adler32Hasher::new();
-        h2.write(b"World!");
+        h2.update(b"World!");
         h1.combine(&h2);
-        assert_eq!(h1.finish(), adler32(1, b"Hello, World!"));
+        assert_eq!(h1.finalize(), Adler32Hasher::hash(b"Hello, World!"));
         assert_eq!(h1.amount(), 13);
     }
 
@@ -1031,23 +1044,26 @@ mod tests {
         use core::hash::Hasher;
         let mut h = Adler32Hasher::new();
         Hasher::write(&mut h, b"Hello World");
-        assert_eq!(Hasher::finish(&h), adler32(1, b"Hello World") as u64);
+        assert_eq!(
+            Hasher::finish(&h),
+            Adler32Hasher::hash(b"Hello World") as u64
+        );
     }
 
     #[test]
     fn hasher_clone() {
         let mut h = Adler32Hasher::new();
-        h.write(b"Hello");
+        h.update(b"Hello");
         let h2 = h.clone();
-        assert_eq!(h.finish(), h2.finish());
+        assert_eq!(h.finalize(), h2.finalize());
         assert_eq!(h.amount(), h2.amount());
     }
 
     #[test]
-    fn hasher_empty_write() {
+    fn hasher_empty_update() {
         let mut h = Adler32Hasher::new();
-        h.write(b"");
-        assert_eq!(h.finish(), 1);
+        h.update(b"");
+        assert_eq!(h.finalize(), Adler32Hasher::INITIAL);
         assert_eq!(h.amount(), 0);
     }
 }
@@ -1171,26 +1187,29 @@ mod parity {
         let data: alloc::vec::Vec<u8> = (0..=255).cycle().take(100_000).collect();
         let expected = libdeflater::adler32(&data);
 
-        // Single write
+        // Single update
         let mut h = Adler32Hasher::new();
-        h.write(&data);
-        assert_eq!(h.finish(), expected);
+        h.update(&data);
+        assert_eq!(h.finalize(), expected);
 
-        // Incremental writes
+        // One-shot hash
+        assert_eq!(Adler32Hasher::hash(&data), expected);
+
+        // Incremental updates
         let mut h = Adler32Hasher::new();
         for chunk in data.chunks(1337) {
-            h.write(chunk);
+            h.update(chunk);
         }
-        assert_eq!(h.finish(), expected);
+        assert_eq!(h.finalize(), expected);
 
         // Combine
         let (a, b) = data.split_at(50_000);
         let mut h1 = Adler32Hasher::new();
-        h1.write(a);
+        h1.update(a);
         let mut h2 = Adler32Hasher::new();
-        h2.write(b);
+        h2.update(b);
         h1.combine(&h2);
-        assert_eq!(h1.finish(), expected);
+        assert_eq!(h1.finalize(), expected);
     }
 
     /// Verify all SIMD dispatch tiers produce identical results to scalar.
