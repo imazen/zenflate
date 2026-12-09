@@ -19,6 +19,7 @@ Pure Rust DEFLATE/zlib/gzip compression and decompression.
 - `src/decompress/` — Decompression (bitstream reader, Huffman tables, inflate loop, streaming)
 - `src/compress/` — Compression (bitstream writer, Huffman construction, block flushing, strategies)
 - `src/compress/budget.rs` — Cooperative `TimeBudget` and `how-far` pulse progress adapter
+- `src/compress/checkpoint.rs` — Lazy progressive `Checkpoint` / `CheckpointAction` callback API
 - `src/fast_bytes.rs` — Safe little-endian byte load and store helpers
 - `src/matchfinder/` — Hash table, hash chain, binary tree matchfinders
 - `src/decompress/mod.rs` — gzip/zlib wrappers integrated into Decompressor
@@ -86,7 +87,10 @@ dated committed runs linked below; unarchived figures are not verified baselines
   multi-trajectory `NearOptimal` (`e23..=30`, `png(19..=30)`), and granular Zopfli-beating
   `FullOptimalConfig` (`e31..=200`, 3→15→184 iters, dual-scored standard Zopfli trajectory,
   8-combo auto-type split search, `lz77_optimal_fixed`, Phase-3 single-block + standard-parse
-  layout comparison, Phase-4 `RunsGuard`).
+  layout comparison, Phase-4 `RunsGuard`), and lazy progressive `Checkpoint` / `CheckpointAction`
+  callbacks (`src/compress/checkpoint.rs`) across `Compressor` and `png::StripCompressor` with
+  O(1) size/stagnation inspection, on-demand `write_*_to` (`write_zlib_with_adler32`), and
+  bit-exact early `Finish` / `Cancel` pruning.
 
 ## Performance (0.4.0)
 

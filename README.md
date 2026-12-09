@@ -155,7 +155,7 @@ decompressor.gzip_decompress(compressed, &mut out, Unstoppable)?;
 
 - [Compression levels](https://github.com/imazen/zenflate/blob/main/docs/usage.md#compression-levels) covers presets, effort 0–200 and libdeflate compatibility.
 - [PNG image data](https://github.com/imazen/zenflate/blob/main/docs/usage.md#png-image-data) and [PNG strips](https://github.com/imazen/zenflate/blob/main/docs/usage.md#png-strips-for-parallel-encode-and-decode) cover filtered rows, parallel strips and history.
-- [Parallel gzip](https://github.com/imazen/zenflate/blob/main/docs/usage.md#parallel-gzip-compression) and [cancellation, time budgets, and `how-far` progress](https://github.com/imazen/zenflate/blob/main/docs/usage.md#cancellation-time-budgets-and-how-far-progress) cover cooperative `TimeBudget` (`with_time_budget`), `enough::Stop`, and `how_far::Pulse` (`*_with_pulse`) for long-running operations.
+- [Parallel gzip](https://github.com/imazen/zenflate/blob/main/docs/usage.md#parallel-gzip-compression) and [cancellation, time budgets, checkpoints, and `how-far` progress](https://github.com/imazen/zenflate/blob/main/docs/usage.md#cancellation-time-budgets-and-how-far-progress) cover cooperative `TimeBudget` (`with_time_budget`), lazy progressive best-checkpoint callbacks (`*_compress_with_checkpoint`, `Checkpoint`, `CheckpointAction`), `enough::Stop`, and `how_far::Pulse` (`*_with_pulse`) for long-running operations.
 
 ## Features
 

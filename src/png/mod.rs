@@ -105,7 +105,7 @@
 use crate::decompress::streaming::{InputSource, StreamDecompressor};
 use crate::error::StreamError;
 #[cfg(feature = "compress")]
-use crate::{CompressionError, CompressionLevel, Compressor};
+use crate::{Checkpoint, CheckpointAction, CompressionError, CompressionLevel, Compressor};
 
 #[cfg(all(test, feature = "compress"))]
 mod tests;
@@ -190,6 +190,43 @@ impl StripCompressor {
             .deflate_compress_segment(strip, is_last, output, stop)
     }
 
+    /// Compress `strip`, invoking `on_checkpoint` after each iterative
+    /// refinement pass and on completion.
+    ///
+    /// Inspecting [`Checkpoint`] sizes and counters is O(1) with zero
+    /// serialization overhead. Calling [`Checkpoint::write_deflate_to`] emits
+    /// a strip segment matching [`compress`](Self::compress) (including the
+    /// `00 00 ff ff` sync-flush marker when `is_last` is `false`); calling
+    /// [`Checkpoint::write_zlib_to`] or [`Checkpoint::write_zlib_with_adler32`]
+    /// always emits a standalone valid zlib stream (appending an empty final
+    /// stored block when `is_last` is `false`).
+    ///
+    /// # Errors
+    ///
+    /// [`CompressionError::InsufficientSpace`] if `output` is too small,
+    /// [`CompressionError::Stopped`] if `stop` fires or `on_checkpoint`
+    /// returns [`CheckpointAction::Cancel`]. The compressor stays usable either
+    /// way.
+    pub fn compress_with_checkpoint<F>(
+        &mut self,
+        strip: &[u8],
+        is_last: bool,
+        output: &mut [u8],
+        stop: impl enough::Stop,
+        on_checkpoint: F,
+    ) -> Result<usize, CompressionError>
+    where
+        F: FnMut(&Checkpoint<'_>) -> CheckpointAction,
+    {
+        self.inner.deflate_compress_segment_with_checkpoint(
+            strip,
+            is_last,
+            output,
+            stop,
+            on_checkpoint,
+        )
+    }
+
     /// Compress the strip `input[strip_start..]`, letting matches reach back
     /// into `input[..strip_start]`: the image bytes just before the strip
     /// (only the last 32 KiB are used). History can recover matches across
@@ -220,6 +257,35 @@ impl StripCompressor {
         assert!(strip_start <= input.len(), "strip_start past the input");
         self.inner
             .deflate_compress_segment_after(input, strip_start, is_last, output, stop)
+    }
+
+    /// Checkpoint-enabled variant of
+    /// [`compress_with_history`](Self::compress_with_history).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `strip_start > input.len()`.
+    pub fn compress_with_history_and_checkpoint<F>(
+        &mut self,
+        input: &[u8],
+        strip_start: usize,
+        is_last: bool,
+        output: &mut [u8],
+        stop: impl enough::Stop,
+        on_checkpoint: F,
+    ) -> Result<usize, CompressionError>
+    where
+        F: FnMut(&Checkpoint<'_>) -> CheckpointAction,
+    {
+        assert!(strip_start <= input.len(), "strip_start past the input");
+        self.inner.deflate_compress_segment_after_with_checkpoint(
+            input,
+            strip_start,
+            is_last,
+            output,
+            stop,
+            on_checkpoint,
+        )
     }
 
     /// Upper bound on [`compress`](Self::compress) output for a strip of

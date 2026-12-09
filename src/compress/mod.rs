@@ -10,6 +10,7 @@ pub(crate) mod bitstream;
 pub(crate) mod block;
 pub(crate) mod block_split;
 mod budget;
+mod checkpoint;
 pub(crate) mod full_optimal;
 mod greedy;
 pub(crate) mod huffman;
@@ -20,6 +21,7 @@ pub(crate) mod png_ultra;
 pub(crate) mod sequences;
 
 pub use self::budget::TimeBudget;
+pub use self::checkpoint::{Checkpoint, CheckpointAction};
 
 #[cfg(not(feature = "std"))]
 use alloc::{boxed::Box, vec::Vec};
@@ -45,6 +47,7 @@ use self::block::{
 };
 use self::block_split::{BlockSplitStats, MIN_BLOCK_LENGTH};
 use self::budget::{ActiveDeadline, ByteProgress, Control, PollAction};
+use self::checkpoint::CheckpointSession;
 use self::greedy::{GreedyCursor, parse_greedy_batch, tally_greedy_offsets};
 use self::near_optimal::{
     MATCH_CACHE_LENGTH, NearOptimalState, clear_old_stats, init_stats, merge_stats,
@@ -1079,7 +1082,7 @@ impl Compressor {
         stop: impl enough::Stop,
     ) -> Result<usize, CompressionError> {
         let stop = (&stop as &dyn enough::Stop).live();
-        self.deflate_compress_controlled(input, output, stop, None)
+        self.deflate_compress_controlled(input, output, stop, None, None)
     }
 
     /// Compress data in raw DEFLATE format, reporting bounded input-byte
@@ -1100,7 +1103,31 @@ impl Compressor {
         } else {
             None
         };
-        self.deflate_compress_controlled(input, output, outer_stop, live_pulse)
+        self.deflate_compress_controlled(input, output, outer_stop, live_pulse, None)
+    }
+
+    /// Compress data in raw DEFLATE format, invoking `on_checkpoint` after
+    /// each iterative refinement pass and on completion.
+    ///
+    /// Inspecting [`Checkpoint`] sizes and counters is O(1) with zero
+    /// serialization overhead; compressed bytes are materialized only when the
+    /// callback calls [`Checkpoint::write_deflate_to`] (or another
+    /// `write_*_to` method) or ends refinement early with
+    /// [`CheckpointAction::Finish`]. Fast single-pass levels invoke
+    /// `on_checkpoint` once on completion.
+    pub fn deflate_compress_with_checkpoint<F>(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        stop: impl enough::Stop,
+        mut on_checkpoint: F,
+    ) -> Result<usize, CompressionError>
+    where
+        F: FnMut(&Checkpoint<'_>) -> CheckpointAction,
+    {
+        let stop = (&stop as &dyn enough::Stop).live();
+        let mut session = CheckpointSession::new(&mut on_checkpoint, self.level, input, true);
+        self.deflate_compress_controlled(input, output, stop, None, Some(&mut session))
     }
 
     fn deflate_compress_controlled(
@@ -1109,6 +1136,7 @@ impl Compressor {
         output: &mut [u8],
         outer_stop: Option<&dyn enough::Stop>,
         pulse: Option<&dyn how_far::Pulse>,
+        mut ckpt: Option<&mut CheckpointSession<'_>>,
     ) -> Result<usize, CompressionError> {
         self.last_time_budget_expired = false;
         let progress = ByteProgress::new(pulse, input.len());
@@ -1139,67 +1167,83 @@ impl Compressor {
                 res?;
             }
             let n = deflate_compress_none(input, output)?;
+            if let Some(session) = ckpt.as_deref_mut() {
+                session.deliver_finalized(&output[..n], (n as u64) * 8)?;
+            }
             progress.finish_remaining();
             return Ok(n);
         }
 
-        let mut os = OutputBitstream::new(output);
+        let (final_len, final_bits) = {
+            let mut os = OutputBitstream::new(output);
 
-        let result = match self.level.strategy() {
-            InternalStrategy::Store => unreachable!(),
-            InternalStrategy::StaticTurbo => self.compress_static_turbo(&mut os, input, ctl),
-            InternalStrategy::Turbo => self.compress_turbo(&mut os, input, ctl),
-            InternalStrategy::FastHt => self.compress_fast_ht(&mut os, input, ctl),
-            InternalStrategy::HtGreedy => self.compress_fastest(&mut os, input, ctl),
-            InternalStrategy::Greedy => self.compress_greedy(&mut os, input, ctl),
-            InternalStrategy::Lazy => self.compress_lazy(&mut os, input, ctl),
-            InternalStrategy::Lazy2 => {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    self.compress_lazy2_x86(&mut os, input, ctl)
+            let result = match self.level.strategy() {
+                InternalStrategy::Store => unreachable!(),
+                InternalStrategy::StaticTurbo => self.compress_static_turbo(&mut os, input, ctl),
+                InternalStrategy::Turbo => self.compress_turbo(&mut os, input, ctl),
+                InternalStrategy::FastHt => self.compress_fast_ht(&mut os, input, ctl),
+                InternalStrategy::HtGreedy => self.compress_fastest(&mut os, input, ctl),
+                InternalStrategy::Greedy => self.compress_greedy(&mut os, input, ctl),
+                InternalStrategy::Lazy => self.compress_lazy(&mut os, input, ctl),
+                InternalStrategy::Lazy2 => {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        self.compress_lazy2_x86(&mut os, input, ctl)
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        self.compress_lazy_generic(&mut os, input, true, ctl)
+                    }
                 }
-                #[cfg(not(target_arch = "x86_64"))]
-                {
-                    self.compress_lazy_generic(&mut os, input, true, ctl)
+                InternalStrategy::NearOptimal => {
+                    self.compress_near_optimal(&mut os, input, ctl, ckpt.as_deref_mut())
                 }
+                InternalStrategy::FullOptimal => {
+                    let cfg = self.full_optimal.as_ref().unwrap().config();
+                    full_optimal::compress_full_optimal(
+                        &mut os,
+                        input,
+                        cfg,
+                        &self.static_codes,
+                        true,
+                        ctl,
+                        ckpt.as_deref_mut(),
+                    )
+                }
+                InternalStrategy::Png(params) => self.compress_png(&mut os, input, params, ctl),
+                InternalStrategy::PngUltra => self.compress_png_ultra(&mut os, input, ctl),
+            };
+
+            if let Some(d) = &deadline {
+                self.last_time_budget_expired = d.is_expired();
             }
-            InternalStrategy::NearOptimal => self.compress_near_optimal(&mut os, input, ctl),
-            InternalStrategy::FullOptimal => {
-                let cfg = self.full_optimal.as_ref().unwrap().config();
-                full_optimal::compress_full_optimal(
-                    &mut os,
-                    input,
-                    cfg,
-                    &self.static_codes,
-                    true,
-                    ctl,
-                )
-            }
-            InternalStrategy::Png(params) => self.compress_png(&mut os, input, params, ctl),
-            InternalStrategy::PngUltra => self.compress_png_ultra(&mut os, input, ctl),
-        };
+            result?;
 
-        if let Some(d) = &deadline {
-            self.last_time_budget_expired = d.is_expired();
-        }
-        result?;
-
-        if os.overflow {
-            return Err(CompressionError::InsufficientSpace);
-        }
-
-        // Write final partial byte if needed
-        if os.bitcount > 0 {
-            if os.pos < os.buf.len() {
-                os.buf[os.pos] = os.bitbuf as u8;
-                os.pos += 1;
-            } else {
+            if os.overflow {
                 return Err(CompressionError::InsufficientSpace);
             }
+
+            let final_bits = (os.pos as u64) * 8 + os.bitcount as u64;
+
+            // Write final partial byte if needed
+            if os.bitcount > 0 {
+                if os.pos < os.buf.len() {
+                    os.buf[os.pos] = os.bitbuf as u8;
+                    os.pos += 1;
+                } else {
+                    return Err(CompressionError::InsufficientSpace);
+                }
+            }
+
+            (os.pos, final_bits)
+        };
+
+        if let Some(session) = ckpt {
+            session.deliver_finalized(&output[..final_len], final_bits)?;
         }
 
         progress.finish_remaining();
-        Ok(os.pos)
+        Ok(final_len)
     }
 
     /// Compress data in zlib format (2-byte header + DEFLATE + Adler-32).
@@ -1210,7 +1254,7 @@ impl Compressor {
         stop: impl enough::Stop,
     ) -> Result<usize, CompressionError> {
         let stop = (&stop as &dyn enough::Stop).live();
-        self.zlib_compress_controlled(input, output, stop, None)
+        self.zlib_compress_controlled(input, output, stop, None, None)
     }
 
     /// Compress data in zlib format, reporting bounded input-byte progress and
@@ -1228,7 +1272,27 @@ impl Compressor {
         } else {
             None
         };
-        self.zlib_compress_controlled(input, output, outer_stop, live_pulse)
+        self.zlib_compress_controlled(input, output, outer_stop, live_pulse, None)
+    }
+
+    /// Compress data in zlib format, invoking `on_checkpoint` after each
+    /// iterative refinement pass and on completion.
+    ///
+    /// See [`deflate_compress_with_checkpoint`](Self::deflate_compress_with_checkpoint)
+    /// for lazy serialization and early-exit semantics.
+    pub fn zlib_compress_with_checkpoint<F>(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        stop: impl enough::Stop,
+        mut on_checkpoint: F,
+    ) -> Result<usize, CompressionError>
+    where
+        F: FnMut(&Checkpoint<'_>) -> CheckpointAction,
+    {
+        let stop = (&stop as &dyn enough::Stop).live();
+        let mut session = CheckpointSession::new(&mut on_checkpoint, self.level, input, true);
+        self.zlib_compress_controlled(input, output, stop, None, Some(&mut session))
     }
 
     fn zlib_compress_controlled(
@@ -1237,21 +1301,25 @@ impl Compressor {
         output: &mut [u8],
         outer_stop: Option<&dyn enough::Stop>,
         pulse: Option<&dyn how_far::Pulse>,
+        ckpt: Option<&mut CheckpointSession<'_>>,
     ) -> Result<usize, CompressionError> {
         if output.len() < 6 {
             return Err(CompressionError::InsufficientSpace);
         }
         output[..2].copy_from_slice(&zlib_header(self.level));
 
-        let compressed_size =
-            self.deflate_compress_controlled(input, &mut output[2..], outer_stop, pulse)?;
+        let body_end = output.len() - 4;
+        let compressed_size = self.deflate_compress_controlled(
+            input,
+            &mut output[2..body_end],
+            outer_stop,
+            pulse,
+            ckpt,
+        )?;
         let total = 2 + compressed_size;
 
         // Adler-32 checksum
         let checksum = adler32(1, input);
-        if total + 4 > output.len() {
-            return Err(CompressionError::InsufficientSpace);
-        }
         output[total..total + 4].copy_from_slice(&checksum.to_be_bytes());
         Ok(total + 4)
     }
@@ -1264,7 +1332,7 @@ impl Compressor {
         stop: impl enough::Stop,
     ) -> Result<usize, CompressionError> {
         let stop = (&stop as &dyn enough::Stop).live();
-        self.gzip_compress_controlled(input, output, stop, None)
+        self.gzip_compress_controlled(input, output, stop, None, None)
     }
 
     /// Compress data in gzip format, reporting bounded input-byte progress and
@@ -1282,7 +1350,27 @@ impl Compressor {
         } else {
             None
         };
-        self.gzip_compress_controlled(input, output, outer_stop, live_pulse)
+        self.gzip_compress_controlled(input, output, outer_stop, live_pulse, None)
+    }
+
+    /// Compress data in gzip format, invoking `on_checkpoint` after each
+    /// iterative refinement pass and on completion.
+    ///
+    /// See [`deflate_compress_with_checkpoint`](Self::deflate_compress_with_checkpoint)
+    /// for lazy serialization and early-exit semantics.
+    pub fn gzip_compress_with_checkpoint<F>(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        stop: impl enough::Stop,
+        mut on_checkpoint: F,
+    ) -> Result<usize, CompressionError>
+    where
+        F: FnMut(&Checkpoint<'_>) -> CheckpointAction,
+    {
+        let stop = (&stop as &dyn enough::Stop).live();
+        let mut session = CheckpointSession::new(&mut on_checkpoint, self.level, input, true);
+        self.gzip_compress_controlled(input, output, stop, None, Some(&mut session))
     }
 
     fn gzip_compress_controlled(
@@ -1291,35 +1379,24 @@ impl Compressor {
         output: &mut [u8],
         outer_stop: Option<&dyn enough::Stop>,
         pulse: Option<&dyn how_far::Pulse>,
+        ckpt: Option<&mut CheckpointSession<'_>>,
     ) -> Result<usize, CompressionError> {
         if output.len() < 18 {
             return Err(CompressionError::InsufficientSpace);
         }
-        // gzip header (10 bytes)
-        output[0] = 0x1F; // ID1
-        output[1] = 0x8B; // ID2
-        output[2] = 0x08; // CM = deflate
-        output[3] = 0x00; // FLG = none
-        output[4..8].copy_from_slice(&[0, 0, 0, 0]); // MTIME
-        // XFL: matches C libdeflate — <2 fastest (0x04), >=8 slowest (0x02), else 0
-        let level = self.level.level();
-        output[8] = if level < 2 {
-            0x04
-        } else if level >= 8 {
-            0x02
-        } else {
-            0x00
-        };
-        output[9] = 0xFF; // OS = unknown
+        output[..10].copy_from_slice(&gzip_header(self.level));
 
-        let compressed_size =
-            self.deflate_compress_controlled(input, &mut output[10..], outer_stop, pulse)?;
+        let body_end = output.len() - 8;
+        let compressed_size = self.deflate_compress_controlled(
+            input,
+            &mut output[10..body_end],
+            outer_stop,
+            pulse,
+            ckpt,
+        )?;
         let total = 10 + compressed_size;
 
         // CRC-32 + ISIZE (8 bytes)
-        if total + 8 > output.len() {
-            return Err(CompressionError::InsufficientSpace);
-        }
         let checksum = crc32(0, input);
         output[total..total + 4].copy_from_slice(&checksum.to_le_bytes());
         let isize = (input.len() as u32).to_le_bytes();
@@ -1351,7 +1428,24 @@ impl Compressor {
         stop: impl enough::Stop,
     ) -> Result<usize, CompressionError> {
         let stop = (&stop as &dyn enough::Stop).live();
-        self.deflate_compress_chunk_with_budget(input, 0, is_last, output, stop)
+        self.deflate_compress_chunk_with_budget(input, 0, is_last, output, stop, None)
+    }
+
+    /// Checkpoint-enabled variant of [`deflate_compress_segment`](Self::deflate_compress_segment).
+    pub(crate) fn deflate_compress_segment_with_checkpoint<F>(
+        &mut self,
+        input: &[u8],
+        is_last: bool,
+        output: &mut [u8],
+        stop: impl enough::Stop,
+        mut on_checkpoint: F,
+    ) -> Result<usize, CompressionError>
+    where
+        F: FnMut(&Checkpoint<'_>) -> CheckpointAction,
+    {
+        let stop = (&stop as &dyn enough::Stop).live();
+        let mut session = CheckpointSession::new(&mut on_checkpoint, self.level, input, is_last);
+        self.deflate_compress_chunk_with_budget(input, 0, is_last, output, stop, Some(&mut session))
     }
 
     /// Like [`deflate_compress_segment`](Self::deflate_compress_segment) for
@@ -1376,6 +1470,7 @@ impl Compressor {
                 is_last,
                 output,
                 stop,
+                None,
             );
         }
         self.deflate_compress_chunk_with_budget(
@@ -1384,6 +1479,49 @@ impl Compressor {
             is_last,
             output,
             stop,
+            None,
+        )
+    }
+
+    /// Checkpoint-enabled variant of [`deflate_compress_segment_after`](Self::deflate_compress_segment_after).
+    pub(crate) fn deflate_compress_segment_after_with_checkpoint<F>(
+        &mut self,
+        input: &[u8],
+        data_start: usize,
+        is_last: bool,
+        output: &mut [u8],
+        stop: impl enough::Stop,
+        mut on_checkpoint: F,
+    ) -> Result<usize, CompressionError>
+    where
+        F: FnMut(&Checkpoint<'_>) -> CheckpointAction,
+    {
+        const WINDOW: usize = 32 * 1024;
+        let stop = (&stop as &dyn enough::Stop).live();
+        let from = data_start.saturating_sub(WINDOW);
+        let mut session = CheckpointSession::new(
+            &mut on_checkpoint,
+            self.level,
+            &input[data_start..],
+            is_last,
+        );
+        if self.level.strategy() == InternalStrategy::FullOptimal {
+            return self.deflate_compress_chunk_with_budget(
+                &input[data_start..],
+                0,
+                is_last,
+                output,
+                stop,
+                Some(&mut session),
+            );
+        }
+        self.deflate_compress_chunk_with_budget(
+            &input[from..],
+            data_start - from,
+            is_last,
+            output,
+            stop,
+            Some(&mut session),
         )
     }
 
@@ -1394,6 +1532,7 @@ impl Compressor {
         is_last_chunk: bool,
         output: &mut [u8],
         outer_stop: Option<&dyn enough::Stop>,
+        ckpt: Option<&mut CheckpointSession<'_>>,
     ) -> Result<usize, CompressionError> {
         self.last_time_budget_expired = false;
         let time_budget = self.time_budget.clone();
@@ -1406,7 +1545,8 @@ impl Compressor {
             None => outer_stop,
         };
         let ctl = Control::new(active_stop, soft_timeout, None);
-        let result = self.deflate_compress_chunk(input, chunk_start, is_last_chunk, output, ctl);
+        let result =
+            self.deflate_compress_chunk(input, chunk_start, is_last_chunk, output, ctl, ckpt);
         if let Some(d) = &deadline {
             self.last_time_budget_expired = d.is_expired();
         }
@@ -4322,12 +4462,13 @@ impl Compressor {
         os: &mut OutputBitstream<'_>,
         input: &[u8],
         ctl: Control<'_>,
+        ckpt: Option<&mut CheckpointSession<'_>>,
     ) -> Result<(), CompressionError> {
         let mut ns = self
             .near_optimal
             .take()
             .expect("near_optimal is present between calls");
-        let result = self.compress_near_optimal_inner(&mut ns, os, input, ctl);
+        let result = self.compress_near_optimal_inner(&mut ns, os, input, ctl, ckpt);
         // Restore on every path: an early return (stop, full output) must
         // leave the compressor reusable.
         self.near_optimal = Some(ns);
@@ -4340,6 +4481,7 @@ impl Compressor {
         os: &mut OutputBitstream<'_>,
         input: &[u8],
         ctl: Control<'_>,
+        mut ckpt: Option<&mut CheckpointSession<'_>>,
     ) -> Result<(), CompressionError> {
         ns.bt_mf.init(input);
         if let Some(g) = self.runs_guard.as_deref_mut() {
@@ -4367,6 +4509,7 @@ impl Compressor {
         let mut prev_block_used_only_literals = false;
         let max_search_depth = self.max_search_depth;
         let mut in_block_begin = self.chunk_start;
+        let mut blocks_done = 0usize;
 
         // Dictionary warm-up: seed binary tree with positions before chunk_start
         if self.chunk_start > 0 {
@@ -4581,7 +4724,8 @@ impl Compressor {
                 }
                 let cache_len_rewound = orig_cache_idx - cache_idx;
 
-                prev_block_used_only_literals = optimize_and_flush_block(
+                let tail = &input[in_block_end..in_end];
+                let (only_lits, finished_early) = optimize_and_flush_block(
                     ns,
                     os,
                     &input[in_block_begin..],
@@ -4604,7 +4748,22 @@ impl Compressor {
                             begin: in_block_begin,
                         }),
                     ctl,
+                    ckpt.as_deref_mut()
+                        .map(|session| near_optimal::BlockCheckpointCtx {
+                            session,
+                            blocks_done,
+                            tail,
+                        }),
                 )?;
+                if finished_early {
+                    if !tail.is_empty() {
+                        block::write_uncompressed_blocks(os, tail, !self.force_nonfinal);
+                    }
+                    ctl.advance(in_end - in_block_begin);
+                    return Ok(());
+                }
+                prev_block_used_only_literals = only_lits;
+                blocks_done += 1;
                 ctl.advance(block_length as usize);
 
                 #[cfg(test)]
@@ -4626,9 +4785,10 @@ impl Compressor {
                 // compressor compressed before.
                 let is_first = in_block_begin == self.chunk_start;
                 let is_final = !self.force_nonfinal && in_next == in_end;
+                let tail = &input[in_next..in_end];
 
                 merge_stats(&mut self.split_stats, ns);
-                prev_block_used_only_literals = optimize_and_flush_block(
+                let (only_lits, finished_early) = optimize_and_flush_block(
                     ns,
                     os,
                     &input[in_block_begin..],
@@ -4651,7 +4811,22 @@ impl Compressor {
                             begin: in_block_begin,
                         }),
                     ctl,
+                    ckpt.as_deref_mut()
+                        .map(|session| near_optimal::BlockCheckpointCtx {
+                            session,
+                            blocks_done,
+                            tail,
+                        }),
                 )?;
+                if finished_early {
+                    if !tail.is_empty() {
+                        block::write_uncompressed_blocks(os, tail, !self.force_nonfinal);
+                    }
+                    ctl.advance(in_end - in_block_begin);
+                    return Ok(());
+                }
+                prev_block_used_only_literals = only_lits;
+                blocks_done += 1;
                 ctl.advance(block_length as usize);
 
                 #[cfg(test)]
@@ -4667,6 +4842,9 @@ impl Compressor {
             }
         }
 
+        if let Some(session) = ckpt {
+            session.blocks_done_final = blocks_done.max(1);
+        }
         Ok(())
     }
 
@@ -4685,6 +4863,7 @@ impl Compressor {
         is_last_chunk: bool,
         output: &mut [u8],
         ctl: Control<'_>,
+        mut ckpt: Option<&mut CheckpointSession<'_>>,
     ) -> Result<usize, CompressionError> {
         // Store, empty, or below the passthrough threshold: uncompressed
         // blocks of the data portion (always byte-aligned at the end).
@@ -4697,6 +4876,9 @@ impl Compressor {
                 let _ = ctl.poll()?;
             }
             let n = deflate_compress_none_chunk(&input[chunk_start..], output, is_last_chunk)?;
+            if let Some(session) = ckpt.as_deref_mut() {
+                session.deliver_finalized(&output[..n], (n as u64) * 8)?;
+            }
             ctl.advance(data_len);
             return Ok(n);
         }
@@ -4704,90 +4886,103 @@ impl Compressor {
         self.chunk_start = chunk_start;
         self.force_nonfinal = !is_last_chunk;
 
-        let mut os = OutputBitstream::new(output);
+        let (final_len, final_bits) = {
+            let mut os = OutputBitstream::new(output);
 
-        let result = match self.level.strategy() {
-            InternalStrategy::StaticTurbo => self.compress_static_turbo(&mut os, input, ctl),
-            InternalStrategy::Turbo => self.compress_turbo(&mut os, input, ctl),
-            InternalStrategy::FastHt => self.compress_fast_ht(&mut os, input, ctl),
-            InternalStrategy::HtGreedy => self.compress_fastest(&mut os, input, ctl),
-            InternalStrategy::Greedy => self.compress_greedy(&mut os, input, ctl),
-            InternalStrategy::Lazy => self.compress_lazy(&mut os, input, ctl),
-            #[cfg(target_arch = "x86_64")]
-            InternalStrategy::Lazy2 => self.compress_lazy2_x86(&mut os, input, ctl),
-            #[cfg(not(target_arch = "x86_64"))]
-            InternalStrategy::Lazy2 => self.compress_lazy_generic(&mut os, input, true, ctl),
-            InternalStrategy::NearOptimal => self.compress_near_optimal(&mut os, input, ctl),
-            InternalStrategy::Png(params) => self.compress_png(&mut os, input, params, ctl),
-            InternalStrategy::PngUltra => self.compress_png_ultra(&mut os, input, ctl),
-            InternalStrategy::FullOptimal => {
-                // FullOptimal has no dictionary warm-up; only independent
-                // segments (`chunk_start == 0`) reach here.
-                debug_assert_eq!(chunk_start, 0);
-                let cfg = self.full_optimal.as_ref().unwrap().config();
-                full_optimal::compress_full_optimal(
-                    &mut os,
-                    &input[chunk_start..],
-                    cfg,
-                    &self.static_codes,
-                    is_last_chunk,
-                    ctl,
-                )
+            let result = match self.level.strategy() {
+                InternalStrategy::StaticTurbo => self.compress_static_turbo(&mut os, input, ctl),
+                InternalStrategy::Turbo => self.compress_turbo(&mut os, input, ctl),
+                InternalStrategy::FastHt => self.compress_fast_ht(&mut os, input, ctl),
+                InternalStrategy::HtGreedy => self.compress_fastest(&mut os, input, ctl),
+                InternalStrategy::Greedy => self.compress_greedy(&mut os, input, ctl),
+                InternalStrategy::Lazy => self.compress_lazy(&mut os, input, ctl),
+                #[cfg(target_arch = "x86_64")]
+                InternalStrategy::Lazy2 => self.compress_lazy2_x86(&mut os, input, ctl),
+                #[cfg(not(target_arch = "x86_64"))]
+                InternalStrategy::Lazy2 => self.compress_lazy_generic(&mut os, input, true, ctl),
+                InternalStrategy::NearOptimal => {
+                    self.compress_near_optimal(&mut os, input, ctl, ckpt.as_deref_mut())
+                }
+                InternalStrategy::Png(params) => self.compress_png(&mut os, input, params, ctl),
+                InternalStrategy::PngUltra => self.compress_png_ultra(&mut os, input, ctl),
+                InternalStrategy::FullOptimal => {
+                    // FullOptimal has no dictionary warm-up; only independent
+                    // segments (`chunk_start == 0`) reach here.
+                    debug_assert_eq!(chunk_start, 0);
+                    let cfg = self.full_optimal.as_ref().unwrap().config();
+                    full_optimal::compress_full_optimal(
+                        &mut os,
+                        &input[chunk_start..],
+                        cfg,
+                        &self.static_codes,
+                        is_last_chunk,
+                        ctl,
+                        ckpt.as_deref_mut(),
+                    )
+                }
+                InternalStrategy::Store => unreachable!(),
+            };
+            if let Err(e) = result {
+                self.chunk_start = 0;
+                self.force_nonfinal = false;
+                return Err(e);
             }
-            InternalStrategy::Store => unreachable!(),
+
+            if os.overflow {
+                self.chunk_start = 0;
+                self.force_nonfinal = false;
+                return Err(CompressionError::InsufficientSpace);
+            }
+
+            let final_bits = if !is_last_chunk {
+                // Sync flush: empty stored block (BFINAL=0, BTYPE=00) for byte alignment.
+                os.add_bits(0, 3); // BFINAL=0 + BTYPE=00
+                os.flush_bits();
+                if os.bitcount > 0 {
+                    if os.pos < os.buf.len() {
+                        os.buf[os.pos] = os.bitbuf as u8;
+                        os.pos += 1;
+                    } else {
+                        self.chunk_start = 0;
+                        self.force_nonfinal = false;
+                        return Err(CompressionError::InsufficientSpace);
+                    }
+                }
+                // LEN=0, NLEN=0xFFFF
+                os.write_le16(0x0000);
+                os.write_le16(0xFFFF);
+                (os.pos as u64) * 8
+            } else {
+                // Last chunk: write final partial byte.
+                let bits = (os.pos as u64) * 8 + os.bitcount as u64;
+                if os.bitcount > 0 {
+                    if os.pos < os.buf.len() {
+                        os.buf[os.pos] = os.bitbuf as u8;
+                        os.pos += 1;
+                    } else {
+                        self.chunk_start = 0;
+                        self.force_nonfinal = false;
+                        return Err(CompressionError::InsufficientSpace);
+                    }
+                }
+                bits
+            };
+
+            if os.overflow {
+                self.chunk_start = 0;
+                self.force_nonfinal = false;
+                return Err(CompressionError::InsufficientSpace);
+            }
+
+            (os.pos, final_bits)
         };
-        if let Err(e) = result {
-            self.chunk_start = 0;
-            self.force_nonfinal = false;
-            return Err(e);
-        }
-
-        if os.overflow {
-            self.chunk_start = 0;
-            self.force_nonfinal = false;
-            return Err(CompressionError::InsufficientSpace);
-        }
-
-        if !is_last_chunk {
-            // Sync flush: empty stored block (BFINAL=0, BTYPE=00) for byte alignment.
-            os.add_bits(0, 3); // BFINAL=0 + BTYPE=00
-            os.flush_bits();
-            if os.bitcount > 0 {
-                if os.pos < os.buf.len() {
-                    os.buf[os.pos] = os.bitbuf as u8;
-                    os.pos += 1;
-                } else {
-                    self.chunk_start = 0;
-                    self.force_nonfinal = false;
-                    return Err(CompressionError::InsufficientSpace);
-                }
-            }
-            // LEN=0, NLEN=0xFFFF
-            os.write_le16(0x0000);
-            os.write_le16(0xFFFF);
-        } else {
-            // Last chunk: write final partial byte.
-            if os.bitcount > 0 {
-                if os.pos < os.buf.len() {
-                    os.buf[os.pos] = os.bitbuf as u8;
-                    os.pos += 1;
-                } else {
-                    self.chunk_start = 0;
-                    self.force_nonfinal = false;
-                    return Err(CompressionError::InsufficientSpace);
-                }
-            }
-        }
-
-        if os.overflow {
-            self.chunk_start = 0;
-            self.force_nonfinal = false;
-            return Err(CompressionError::InsufficientSpace);
-        }
 
         self.chunk_start = 0;
         self.force_nonfinal = false;
-        Ok(os.pos)
+        if let Some(session) = ckpt {
+            session.deliver_finalized(&output[..final_len], final_bits)?;
+        }
+        Ok(final_len)
     }
 
     /// Simple literal-only compressor that exercises the full block flushing path.
@@ -4921,7 +5116,7 @@ impl Compressor {
             || input.len() < 32 * 1024
             || level.strategy() == InternalStrategy::FullOptimal
         {
-            return self.gzip_compress_controlled(input, output, outer_stop, pulse);
+            return self.gzip_compress_controlled(input, output, outer_stop, pulse, None);
         }
 
         self.last_time_budget_expired = false;
@@ -4987,6 +5182,7 @@ impl Compressor {
                                 is_last,
                                 &mut buf,
                                 shared_ctl,
+                                None,
                             )?;
                             buf.truncate(size);
 
@@ -5341,6 +5537,19 @@ pub(crate) fn zlib_header(level: CompressionLevel) -> [u8; 2] {
         flg + (31 - check) as u8
     };
     [cmf, flg]
+}
+
+/// The 10-byte gzip header matching C libdeflate's XFL mapping.
+pub(crate) fn gzip_header(level: CompressionLevel) -> [u8; 10] {
+    let level = level.level();
+    let xfl = if level < 2 {
+        0x04
+    } else if level >= 8 {
+        0x02
+    } else {
+        0x00
+    };
+    [0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, xfl, 0xFF]
 }
 
 #[cfg(test)]

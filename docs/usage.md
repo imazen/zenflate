@@ -226,3 +226,47 @@ with zero overhead when passing `&NoPulse`, use:
   step and advances by newly produced output bytes).
 - Count-only scan (`scan` + `alloc` features): `deflate_scan_with_pulse` and
   `zlib_scan_with_pulse`.
+
+#### Progressive best-checkpoint callbacks
+
+Iterative levels (`NearOptimal` `new(23..=30)` / `png(19..=30)` and
+`FullOptimal` `new(31..=200)` / `png(31..=200)`) expose a zero-overhead-when-unused
+progressive callback API:
+
+- `Compressor`: `deflate_compress_with_checkpoint`,
+  `zlib_compress_with_checkpoint`, `gzip_compress_with_checkpoint`.
+- `png::StripCompressor`: `compress_with_checkpoint`,
+  `compress_with_history_and_checkpoint`.
+
+Fast single-pass levels invoke the callback once upon completion; iterative
+levels invoke it after every DP pass (plus pass `0` for the initial
+block-split seed parse in `FullOptimal`). Non-callback methods pass `None`
+internally and incur zero checkpoint overhead.
+
+Inside the callback, `Checkpoint<'_>` borrows the compressor's existing best
+parse in-place:
+
+- **O(1) inspection (zero serialization):** `deflate_bytes()`, `zlib_bytes()`,
+  `gzip_bytes()`, `exact_bits()`, `improved()`, `stagnant_passes()`, `pass()`,
+  `blocks_done()`, and `blocks_total()`.
+- **On-demand serialization:** `write_deflate_to`, `write_zlib_to`,
+  `write_zlib_with_adler32` (reusing a caller-precomputed Adler-32), and
+  `write_gzip_to`. For non-final `StripCompressor` strips (`is_last = false`),
+  `write_deflate_to` preserves the strip sync-flush marker (`00 00 ff ff`),
+  while `write_zlib_to` / `write_zlib_with_adler32` / `write_gzip_to` append an
+  empty final stored block (`+5` bytes) to always produce a standalone valid
+  container stream.
+- **Control actions (`CheckpointAction`):**
+  - `Continue` — keep refining.
+  - `Finish` — stop refining immediately and emit the exact same bytes that
+    `write_*_to` would write on this checkpoint, with no trailing callbacks.
+  - `Cancel` — abort immediately with `CompressionError::Stopped(StopReason::Cancelled)`
+    while leaving the compressor reusable.
+
+Because the callback is a per-call borrowed `FnMut(&Checkpoint<'_>) -> CheckpointAction`
+(no `'static` requirement), parallel PNG row-filter co-optimization can run
+candidates inside `std::thread::scope`, check `ckpt.zlib_bytes()` against a
+shared `&AtomicUsize` incumbent without serializing dominated candidates,
+materialize only strict wins with `write_zlib_with_adler32`, and prune
+stagnating dominated candidates early using `stagnant_passes()` +
+`CheckpointAction::Cancel`.

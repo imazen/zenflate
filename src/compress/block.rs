@@ -1650,8 +1650,171 @@ fn flush_block_inner(
     os.bitcount = bitcount;
 }
 
+/// Exact bit count written by [`write_uncompressed_blocks`] for `data_len`
+/// bytes starting at `bit_offset` (`0..=7`).
+#[inline]
+pub(crate) fn uncompressed_tail_bits(data_len: usize, bit_offset: u32) -> u64 {
+    if data_len == 0 {
+        return 0;
+    }
+    let align_bits = (8 - ((bit_offset + 3) & 7)) & 7;
+    let num_full_blocks = (data_len - 1) / 0xFFFF;
+    3 + align_bits as u64 + 32 + (40 * num_full_blocks as u64) + (8 * data_len as u64)
+}
+
+/// Apply the stream or non-final segment end trailer to an exact bit count.
+///
+/// Final segments keep their exact bit count (rounded up to whole bytes when
+/// flushed). Non-final segments append an empty stored block (`BFINAL=0,
+/// BTYPE=00`, align to byte boundary, then `00 00 ff ff`).
+#[inline]
+pub(crate) fn apply_segment_trailer_bits(bits: u64, is_last_segment: bool) -> u64 {
+    if is_last_segment {
+        bits
+    } else {
+        ((bits + 3 + 7) & !7) + 32
+    }
+}
+
+/// Exact dynamic-Huffman and static-Huffman block bit costs matching
+/// `flush_block_inner` (independent of starting bit alignment).
+pub(crate) fn flushed_block_huffman_bits(
+    freqs: &DeflateFreqs,
+    codes: &DeflateCodes,
+    static_codes: &DeflateCodes,
+    use_best_precode: bool,
+    scratch: &mut HuffmanScratch,
+) -> (u64, u64) {
+    let mut num_litlen_syms = DEFLATE_NUM_LITLEN_SYMS as usize;
+    while num_litlen_syms > 257 && codes.lens_litlen[num_litlen_syms - 1] == 0 {
+        num_litlen_syms -= 1;
+    }
+    let mut num_offset_syms = DEFLATE_NUM_OFFSET_SYMS as usize;
+    while num_offset_syms > 1 && codes.lens_offset[num_offset_syms - 1] == 0 {
+        num_offset_syms -= 1;
+    }
+
+    let total_lens = num_litlen_syms + num_offset_syms;
+    let mut combined_lens = [0u8; (DEFLATE_NUM_LITLEN_SYMS + DEFLATE_NUM_OFFSET_SYMS) as usize];
+    combined_lens[..num_litlen_syms].copy_from_slice(&codes.lens_litlen[..num_litlen_syms]);
+    combined_lens[num_litlen_syms..total_lens]
+        .copy_from_slice(&codes.lens_offset[..num_offset_syms]);
+
+    let (precode_freqs, precode_lens, num_explicit_lens) = if use_best_precode {
+        let best = compute_precode_items_best(&combined_lens[..total_lens], scratch);
+        (
+            best.precode_freqs,
+            best.precode_lens,
+            best.num_explicit_lens,
+        )
+    } else {
+        let mut pf = [0u32; DEFLATE_NUM_PRECODE_SYMS as usize];
+        let mut pi = [0u32; (DEFLATE_NUM_LITLEN_SYMS + DEFLATE_NUM_OFFSET_SYMS) as usize];
+        let _ = compute_precode_items(&combined_lens[..total_lens], &mut pf, &mut pi);
+
+        let mut pl = [0u8; DEFLATE_NUM_PRECODE_SYMS as usize];
+        let mut pc = [0u32; DEFLATE_NUM_PRECODE_SYMS as usize];
+        make_huffman_code(
+            DEFLATE_NUM_PRECODE_SYMS as usize,
+            DEFLATE_MAX_PRE_CODEWORD_LEN,
+            &pf,
+            &mut pl,
+            &mut pc,
+        );
+
+        let mut n = DEFLATE_NUM_PRECODE_SYMS as usize;
+        while n > 4 && pl[DEFLATE_PRECODE_LENS_PERMUTATION[n - 1] as usize] == 0 {
+            n -= 1;
+        }
+        (pf, pl, n)
+    };
+
+    let mut dynamic_cost = 3u64;
+    let mut static_cost = 3u64;
+
+    dynamic_cost += 5 + 5 + 4 + (3 * num_explicit_lens as u64);
+    for (sym, (&freq, &len)) in precode_freqs.iter().zip(precode_lens.iter()).enumerate() {
+        let extra = EXTRA_PRECODE_BITS[sym] as u64;
+        dynamic_cost += freq as u64 * (extra + len as u64);
+    }
+
+    for sym in 0..144usize {
+        dynamic_cost += freqs.litlen[sym] as u64 * codes.lens_litlen[sym] as u64;
+        static_cost += freqs.litlen[sym] as u64 * 8;
+    }
+    for sym in 144..256usize {
+        dynamic_cost += freqs.litlen[sym] as u64 * codes.lens_litlen[sym] as u64;
+        static_cost += freqs.litlen[sym] as u64 * 9;
+    }
+
+    dynamic_cost += codes.lens_litlen[DEFLATE_END_OF_BLOCK as usize] as u64;
+    static_cost += 7;
+
+    for (i, &extra_bits) in DEFLATE_LENGTH_EXTRA_BITS.iter().enumerate() {
+        let sym = DEFLATE_FIRST_LEN_SYM as usize + i;
+        let extra = extra_bits as u64;
+        dynamic_cost += freqs.litlen[sym] as u64 * (extra + codes.lens_litlen[sym] as u64);
+        static_cost += freqs.litlen[sym] as u64 * (extra + static_codes.lens_litlen[sym] as u64);
+    }
+
+    for (sym, &extra_bits) in DEFLATE_OFFSET_EXTRA_BITS[..30].iter().enumerate() {
+        let extra = extra_bits as u64;
+        dynamic_cost += freqs.offset[sym] as u64 * (extra + codes.lens_offset[sym] as u64);
+        static_cost += freqs.offset[sym] as u64 * (extra + 5);
+    }
+
+    (dynamic_cost, static_cost)
+}
+
+/// Exact number of bits written by `flush_block_inner` given precomputed
+/// `(dynamic_cost, static_cost)` and starting `bit_offset` (`0..=7`).
+#[inline]
+pub(crate) fn flushed_block_bits_from_costs(
+    dynamic_cost: u64,
+    static_cost: u64,
+    block_length: usize,
+    bit_offset: u32,
+) -> u64 {
+    let align_bits = (8 - ((bit_offset + 3) & 7)) & 7;
+    let num_full_blocks = block_length.saturating_sub(1) / 0xFFFF;
+    let uncompressed_cmp =
+        align_bits as u64 + 32 + (40 * num_full_blocks as u64) + (8 * block_length as u64);
+
+    let best_cmp = dynamic_cost.min(static_cost).min(uncompressed_cmp);
+    if best_cmp == uncompressed_cmp {
+        uncompressed_tail_bits(block_length, bit_offset)
+    } else {
+        best_cmp
+    }
+}
+
+/// Exact number of bits that [`flush_block`] (`use_best_precode == false`) or
+/// [`flush_block_best`] (`use_best_precode == true`) will emit for a block with
+/// `freqs`, `codes`, and `block_length`, starting at `bit_offset` (`0..=7`).
+///
+/// Mirrors `flush_block_inner`'s exact block-type choice (dynamic vs static vs
+/// uncompressed) and exact bit output (including the 3-bit uncompressed header
+/// written by [`write_uncompressed_blocks`]).
+pub(crate) fn flushed_block_bits_exact(
+    freqs: &DeflateFreqs,
+    codes: &DeflateCodes,
+    static_codes: &DeflateCodes,
+    block_length: usize,
+    bit_offset: u32,
+    use_best_precode: bool,
+    scratch: &mut HuffmanScratch,
+) -> u64 {
+    let (dynamic_cost, static_cost) =
+        flushed_block_huffman_bits(freqs, codes, static_codes, use_best_precode, scratch);
+    flushed_block_bits_from_costs(dynamic_cost, static_cost, block_length, bit_offset)
+}
+
 /// Write uncompressed block(s), splitting at UINT16_MAX boundaries.
-fn write_uncompressed_blocks(os: &mut OutputBitstream<'_>, data: &[u8], is_final_block: bool) {
+pub(crate) fn write_uncompressed_blocks(
+    os: &mut OutputBitstream<'_>,
+    data: &[u8],
+    is_final_block: bool,
+) {
     let mut remaining = data;
 
     while !remaining.is_empty() {

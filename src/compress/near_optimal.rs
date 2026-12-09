@@ -18,10 +18,12 @@ use crate::matchfinder::bt::{BtMatchfinder, LzMatch};
 use super::bitstream::OutputBitstream;
 use super::block::{
     BlockOutput, DeflateCodes, DeflateFreqs, EXTRA_PRECODE_BITS, LENGTH_SLOT,
-    compute_precode_items, exact_dynamic_block_bits, finish_block_with_codes, flush_block,
-    flush_block_best, make_huffman_codes, make_huffman_codes_best_with_scratch,
+    apply_segment_trailer_bits, compute_precode_items, exact_dynamic_block_bits,
+    finish_block_with_codes, flush_block, flush_block_best, flushed_block_bits_exact,
+    make_huffman_codes, make_huffman_codes_best_with_scratch, uncompressed_tail_bits,
 };
 use super::block_split::{BlockSplitStats, MIN_BLOCK_LENGTH, NUM_OBSERVATION_TYPES};
+use super::checkpoint::{CheckpointKind, CheckpointSession};
 use super::huffman::{make_huffman_code, optimize_huffman_for_rle};
 use super::katajainen::HuffmanScratch;
 use super::png_mode::{RunsGuard, encoded_bits};
@@ -905,12 +907,102 @@ impl NearOptGuard<'_> {
     }
 }
 
+/// Per-block checkpoint context threaded into near-optimal refinement.
+pub(crate) struct BlockCheckpointCtx<'a, 'cb> {
+    pub session: &'a mut CheckpointSession<'cb>,
+    pub blocks_done: usize,
+    pub tail: &'a [u8],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_near_opt_pass(
+    ctx: &mut BlockCheckpointCtx<'_, '_>,
+    os: &mut OutputBitstream<'_>,
+    block_begin: &[u8],
+    block_length: u32,
+    saved_path: &[u32],
+    offset_slot_full: &[u8],
+    best_freqs: &DeflateFreqs,
+    best_codes: &DeflateCodes,
+    static_codes: &DeflateCodes,
+    use_best_precode: bool,
+    best_flushed_bits: u64,
+) -> Result<bool, crate::CompressionError> {
+    let prefix_bits = (os.pos as u64) * 8 + os.bitcount as u64;
+    let after_block_bits = prefix_bits + best_flushed_bits;
+    let tail_bits = uncompressed_tail_bits(ctx.tail.len(), (after_block_bits & 7) as u32);
+    let total_bits =
+        apply_segment_trailer_bits(after_block_bits + tail_bits, ctx.session.is_last_segment);
+    let deflate_bytes = total_bits.div_ceil(8) as usize;
+    let exact_bits = ctx.tail.is_empty().then_some(total_bits);
+    let blocks_total = if ctx.tail.is_empty() {
+        ctx.blocks_done + 1
+    } else {
+        ctx.blocks_done + 1 + ctx.tail.len().div_ceil(SOFT_MAX_BLOCK_LENGTH)
+    };
+    let kind = CheckpointKind::NearOptimal {
+        prefix_bytes: &os.buf[..os.pos],
+        prefix_bitbuf: os.bitbuf,
+        prefix_bitcount: os.bitcount,
+        block_begin,
+        block_length: block_length as usize,
+        items: saved_path,
+        offset_slot_full,
+        freqs: best_freqs,
+        codes: best_codes,
+        static_codes,
+        use_best_precode,
+        tail: ctx.tail,
+    };
+    let finished = ctx.session.deliver(
+        kind,
+        total_bits,
+        exact_bits,
+        deflate_bytes,
+        true,
+        ctx.blocks_done,
+        blocks_total,
+    )?;
+    if finished {
+        let early_final = ctx.session.is_last_segment && ctx.tail.is_empty();
+        let block_output = BlockOutput::Optimum {
+            items: saved_path,
+            block_length: block_length as usize,
+            offset_slot_full,
+        };
+        if use_best_precode {
+            flush_block_best(
+                os,
+                block_begin,
+                block_length as usize,
+                block_output,
+                best_freqs,
+                best_codes,
+                static_codes,
+                early_final,
+            );
+        } else {
+            flush_block(
+                os,
+                block_begin,
+                block_length as usize,
+                block_output,
+                best_freqs,
+                best_codes,
+                static_codes,
+                early_final,
+            );
+        }
+    }
+    Ok(finished)
+}
+
 /// Optimize and flush a near-optimal block.
 ///
 /// Runs multiple optimization passes, considers literal-only and static blocks,
 /// then flushes using the best approach.
 ///
-/// Returns true if the block used only literals (no matches).
+/// Returns `(used_only_literals, finished_by_checkpoint)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn optimize_and_flush_block(
     ns: &mut NearOptimalState,
@@ -929,9 +1021,10 @@ pub(crate) fn optimize_and_flush_block(
     libdeflate_compat: bool,
     guard: Option<NearOptGuard<'_>>,
     ctl: super::budget::Control<'_>,
-) -> Result<bool, crate::CompressionError> {
+    ckpt_ctx: Option<BlockCheckpointCtx<'_, '_>>,
+) -> Result<(bool, bool), crate::CompressionError> {
     if libdeflate_compat {
-        return optimize_and_flush_block_libdeflate(
+        let only_lits = optimize_and_flush_block_libdeflate(
             ns,
             os,
             block_begin,
@@ -945,7 +1038,8 @@ pub(crate) fn optimize_and_flush_block(
             split_stats,
             max_search_depth,
             ctl,
-        );
+        )?;
+        return Ok((only_lits, false));
     }
 
     optimize_and_flush_block_native(
@@ -964,6 +1058,7 @@ pub(crate) fn optimize_and_flush_block(
         effort,
         guard,
         ctl,
+        ckpt_ctx,
     )
 }
 
@@ -1186,7 +1281,8 @@ fn optimize_and_flush_block_native(
     effort: u32,
     mut guard: Option<NearOptGuard<'_>>,
     ctl: super::budget::Control<'_>,
-) -> Result<bool, crate::CompressionError> {
+    mut ckpt_ctx: Option<BlockCheckpointCtx<'_, '_>>,
+) -> Result<(bool, bool), crate::CompressionError> {
     let use_best_precode = effort >= 23;
     let max_passes = ns.max_optim_passes;
 
@@ -1217,7 +1313,7 @@ fn optimize_and_flush_block_native(
             static_codes,
             is_final_block,
         );
-        return Ok(true);
+        return Ok((true, false));
     }
 
     // Use the literal counts before the static trial overwrites them.
@@ -1251,6 +1347,7 @@ fn optimize_and_flush_block_native(
     }
 
     let mut best_true_cost = u32::MAX;
+    let mut best_flushed_bits = 0u64;
     let mut best_freqs = DeflateFreqs::default();
     let mut best_codes = DeflateCodes::default();
     let mut passes_used = 0u32;
@@ -1285,6 +1382,37 @@ fn optimize_and_flush_block_native(
             best_freqs = freqs.clone();
             best_codes = codes.clone();
             ns.costs_saved = ns.costs.clone();
+        }
+
+        if !os.overflow
+            && let Some(ctx) = ckpt_ctx.as_mut()
+        {
+            if improved {
+                best_flushed_bits = flushed_block_bits_exact(
+                    &best_freqs,
+                    &best_codes,
+                    static_codes,
+                    block_length as usize,
+                    os.bitcount,
+                    use_best_precode,
+                    &mut ns.huff_scratch,
+                );
+            }
+            if deliver_near_opt_pass(
+                ctx,
+                os,
+                block_begin,
+                block_length,
+                &ns.saved_path[DP_AHEAD..],
+                &ns.offset_slot_full,
+                &best_freqs,
+                &best_codes,
+                static_codes,
+                use_best_precode,
+                best_flushed_bits,
+            )? {
+                return Ok((false, true));
+            }
         }
 
         if !improved
@@ -1341,12 +1469,43 @@ fn optimize_and_flush_block_native(
                     use_best_precode,
                     &mut ns.huff_scratch,
                 );
-                if true_cost < best_true_cost {
+                let improved = true_cost < best_true_cost;
+                if improved {
                     best_true_cost = true_cost;
                     core::mem::swap(&mut ns.path_work, &mut ns.saved_path);
                     best_freqs = freqs.clone();
                     best_codes = codes.clone();
                     ns.costs_saved = ns.costs.clone();
+                }
+                if !os.overflow
+                    && let Some(ctx) = ckpt_ctx.as_mut()
+                {
+                    if improved {
+                        best_flushed_bits = flushed_block_bits_exact(
+                            &best_freqs,
+                            &best_codes,
+                            static_codes,
+                            block_length as usize,
+                            os.bitcount,
+                            use_best_precode,
+                            &mut ns.huff_scratch,
+                        );
+                    }
+                    if deliver_near_opt_pass(
+                        ctx,
+                        os,
+                        block_begin,
+                        block_length,
+                        &ns.saved_path[DP_AHEAD..],
+                        &ns.offset_slot_full,
+                        &best_freqs,
+                        &best_codes,
+                        static_codes,
+                        use_best_precode,
+                        best_flushed_bits,
+                    )? {
+                        return Ok((false, true));
+                    }
                 }
                 if step == 0 && passes_used < max_passes {
                     let prev_pass_costs = ns.costs.clone();
@@ -1431,12 +1590,43 @@ fn optimize_and_flush_block_native(
                         use_best_precode,
                         &mut ns.huff_scratch,
                     );
-                    if true_cost < best_true_cost {
+                    let improved = true_cost < best_true_cost;
+                    if improved {
                         best_true_cost = true_cost;
                         core::mem::swap(&mut ns.path_work, &mut ns.saved_path);
                         best_freqs = freqs.clone();
                         best_codes = codes.clone();
                         ns.costs_saved = ns.costs.clone();
+                    }
+                    if !os.overflow
+                        && let Some(ctx) = ckpt_ctx.as_mut()
+                    {
+                        if improved {
+                            best_flushed_bits = flushed_block_bits_exact(
+                                &best_freqs,
+                                &best_codes,
+                                static_codes,
+                                block_length as usize,
+                                os.bitcount,
+                                use_best_precode,
+                                &mut ns.huff_scratch,
+                            );
+                        }
+                        if deliver_near_opt_pass(
+                            ctx,
+                            os,
+                            block_begin,
+                            block_length,
+                            &ns.saved_path[DP_AHEAD..],
+                            &ns.offset_slot_full,
+                            &best_freqs,
+                            &best_codes,
+                            static_codes,
+                            use_best_precode,
+                            best_flushed_bits,
+                        )? {
+                            return Ok((false, true));
+                        }
                     }
                     if step == 0 && passes_used < max_passes {
                         let prev_pass_costs = ns.costs.clone();
@@ -1463,7 +1653,7 @@ fn optimize_and_flush_block_native(
                 && let Some(g) = guard.as_mut()
                 && g.flush_if_runs_win(os, block_length, freqs, codes, static_codes, is_final_block)
             {
-                return Ok(false);
+                return Ok((false, false));
             }
 
             let seq = Sequence {
@@ -1486,7 +1676,7 @@ fn optimize_and_flush_block_native(
                 static_codes,
                 is_final_block,
             );
-            return Ok(true);
+            return Ok((true, false));
         } else {
             // Static block is best — recompute with static costs
             set_costs_from_codes(&mut ns.costs, static_codes);
@@ -1518,7 +1708,7 @@ fn optimize_and_flush_block_native(
         && let Some(g) = guard.as_mut()
         && g.flush_if_runs_win(os, block_length, freqs, codes, static_codes, is_final_block)
     {
-        return Ok(false);
+        return Ok((false, false));
     }
 
     let flush_fn = if use_best_precode && !timed_out {
@@ -1541,7 +1731,7 @@ fn optimize_and_flush_block_native(
         is_final_block,
     );
 
-    Ok(false)
+    Ok((false, false))
 }
 
 // ---- Statistics helpers ----

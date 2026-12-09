@@ -547,13 +547,13 @@ fn find_longest_match_loop(
 // ---- LZ77 Store ----
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LitLen {
+pub(crate) enum LitLen {
     Literal(u16),
     LengthDist(u16, u16),
 }
 
 impl LitLen {
-    const fn size(&self) -> usize {
+    pub(crate) const fn size(&self) -> usize {
         match *self {
             Self::Literal(_) => 1,
             Self::LengthDist(len, _) => len as usize,
@@ -1621,6 +1621,218 @@ fn blocksplit(
 struct OptimalParses {
     best: Lz77Store,
     standard: Option<Lz77Store>,
+    finished_early: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ChunkBitSummary {
+    dynamic_bits: u64,
+    static_bits: u64,
+    block_length: usize,
+}
+
+struct FullOptBlockCkpt<'a, 'cb> {
+    session: &'a mut super::checkpoint::CheckpointSession<'cb>,
+    block_index: usize,
+    num_blocks: usize,
+    completed_litlens: &'a [LitLen],
+    completed_splits: &'a [usize],
+    seed_litlens: &'a [LitLen],
+    remaining_seed_splits: &'a [usize],
+    per_block_chunks: &'a mut [Vec<ChunkBitSummary>],
+    static_codes: &'a DeflateCodes,
+}
+
+const MAX_ITEMS_PER_BLOCK: usize = 1 << 22;
+
+fn summarize_litlen_slice(
+    items: &[LitLen],
+    static_codes: &DeflateCodes,
+    scratch: &mut HuffmanScratch,
+    out: &mut Vec<ChunkBitSummary>,
+) {
+    out.clear();
+    if items.is_empty() {
+        return;
+    }
+    let mut item_start = 0usize;
+    let mut freqs = DeflateFreqs::default();
+    let mut codes = DeflateCodes::default();
+    while item_start < items.len() {
+        let item_end = (item_start + MAX_ITEMS_PER_BLOCK).min(items.len());
+        freqs.reset();
+        let mut block_length = 0usize;
+        for &litlen in &items[item_start..item_end] {
+            match litlen {
+                LitLen::Literal(lit) => freqs.litlen[lit as usize] += 1,
+                LitLen::LengthDist(len, dist) => {
+                    let len_slot = LENGTH_SLOT[len as usize] as usize;
+                    freqs.litlen[DEFLATE_FIRST_LEN_SYM as usize + len_slot] += 1;
+                    freqs.offset[get_offset_slot(dist as u32) as usize] += 1;
+                }
+            }
+            block_length += litlen.size();
+        }
+        freqs.litlen[DEFLATE_END_OF_BLOCK as usize] += 1;
+        make_huffman_codes_best_with_scratch(&freqs, &mut codes, scratch);
+        let (dynamic_bits, static_bits) =
+            super::block::flushed_block_huffman_bits(&freqs, &codes, static_codes, true, scratch);
+        out.push(ChunkBitSummary {
+            dynamic_bits,
+            static_bits,
+            block_length,
+        });
+        item_start = item_end;
+    }
+}
+
+fn total_chunks_bits(per_block: &[Vec<ChunkBitSummary>], is_last_segment: bool) -> u64 {
+    let mut bits = 0u64;
+    for chunks in per_block {
+        for chunk in chunks {
+            bits += super::block::flushed_block_bits_from_costs(
+                chunk.dynamic_bits,
+                chunk.static_bits,
+                chunk.block_length,
+                (bits & 7) as u32,
+            );
+        }
+    }
+    super::block::apply_segment_trailer_bits(bits, is_last_segment)
+}
+
+/// Bit-exact encoder for a single `LitLen` block slice (matching
+/// `summarize_litlen_slice` bit-for-bit, subdividing at `MAX_ITEMS_PER_BLOCK`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_litlen_slice_fast(
+    os: &mut OutputBitstream<'_>,
+    input: &[u8],
+    mut byte_offset: usize,
+    items: &[LitLen],
+    static_codes: &DeflateCodes,
+    scratch: &mut HuffmanScratch,
+    is_final_block: bool,
+) -> usize {
+    if items.is_empty() {
+        return byte_offset;
+    }
+    let mut item_start = 0usize;
+    let mut freqs = DeflateFreqs::default();
+    let mut codes = DeflateCodes::default();
+    let mut sequences = Vec::new();
+    while item_start < items.len() {
+        let item_end = (item_start + MAX_ITEMS_PER_BLOCK).min(items.len());
+        let chunk = &items[item_start..item_end];
+        let last = item_end == items.len();
+
+        freqs.reset();
+        sequences.clear();
+        sequences.reserve(chunk.len() + 1);
+        let mut block_length = 0usize;
+        let mut litrunlen = 0u32;
+        for &litlen in chunk {
+            match litlen {
+                LitLen::Literal(lit) => {
+                    freqs.litlen[lit as usize] += 1;
+                    litrunlen += 1;
+                }
+                LitLen::LengthDist(len, dist) => {
+                    let len_slot = LENGTH_SLOT[len as usize] as usize;
+                    let offset_slot = get_offset_slot(dist as u32);
+                    freqs.litlen[DEFLATE_FIRST_LEN_SYM as usize + len_slot] += 1;
+                    freqs.offset[offset_slot as usize] += 1;
+                    sequences.push(Sequence {
+                        litrunlen_and_length: litrunlen
+                            | ((len as u32) << super::sequences::SEQ_LENGTH_SHIFT),
+                        offset: dist,
+                        offset_slot: offset_slot as u16,
+                    });
+                    litrunlen = 0;
+                }
+            }
+            block_length += litlen.size();
+        }
+        freqs.litlen[DEFLATE_END_OF_BLOCK as usize] += 1;
+        sequences.push(Sequence {
+            litrunlen_and_length: litrunlen,
+            offset: 0,
+            offset_slot: 0,
+        });
+
+        make_huffman_codes_best_with_scratch(&freqs, &mut codes, scratch);
+        flush_block_best(
+            os,
+            &input[byte_offset..],
+            block_length,
+            BlockOutput::Sequences(&sequences),
+            &freqs,
+            &codes,
+            static_codes,
+            is_final_block && last,
+        );
+        byte_offset += block_length;
+        item_start = item_end;
+    }
+    byte_offset
+}
+
+/// Encode a full-optimal checkpoint's sequence of blocks (completed + optional
+/// current + remaining seed) into `os`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_full_optimal_blocks(
+    os: &mut OutputBitstream<'_>,
+    input: &[u8],
+    completed_litlens: &[LitLen],
+    completed_splits: &[usize],
+    current_litlens: Option<&[LitLen]>,
+    seed_litlens: &[LitLen],
+    remaining_seed_splits: &[usize],
+    static_codes: &DeflateCodes,
+    scratch: &mut HuffmanScratch,
+    is_last_segment: bool,
+) {
+    let num_completed = completed_splits.len().saturating_sub(1);
+    let has_current = current_litlens.is_some();
+    let num_remaining = remaining_seed_splits.len().saturating_sub(1);
+    let mut byte_offset = 0usize;
+
+    for (i, w) in completed_splits.windows(2).enumerate() {
+        let is_last_block = !has_current && num_remaining == 0 && i + 1 == num_completed;
+        byte_offset = encode_litlen_slice_fast(
+            os,
+            input,
+            byte_offset,
+            &completed_litlens[w[0]..w[1]],
+            static_codes,
+            scratch,
+            is_last_segment && is_last_block,
+        );
+    }
+    if let Some(cur) = current_litlens {
+        let is_last_block = num_remaining == 0;
+        byte_offset = encode_litlen_slice_fast(
+            os,
+            input,
+            byte_offset,
+            cur,
+            static_codes,
+            scratch,
+            is_last_segment && is_last_block,
+        );
+    }
+    for (j, w) in remaining_seed_splits.windows(2).enumerate() {
+        let is_last_block = j + 1 == num_remaining;
+        byte_offset = encode_litlen_slice_fast(
+            os,
+            input,
+            byte_offset,
+            &seed_litlens[w[0]..w[1]],
+            static_codes,
+            scratch,
+            is_last_segment && is_last_block,
+        );
+    }
+    debug_assert_eq!(byte_offset, input.len());
 }
 
 /// One-pass forward DP parse using RFC 1951 static (fixed) Huffman costs.
@@ -1677,6 +1889,7 @@ fn lz77_optimal(
     keep_standard: bool,
     seed: Option<&Lz77Store>,
     stop: Option<&dyn enough::Stop>,
+    mut ckpt: Option<FullOptBlockCkpt<'_, '_>>,
 ) -> Result<OptimalParses, CompressionError> {
     if let Some(seed) = seed
         && soft(stop.check())?.is_none()
@@ -1684,6 +1897,7 @@ fn lz77_optimal(
         return Ok(OptimalParses {
             best: seed.clone(),
             standard: keep_standard.then(|| seed.clone()),
+            finished_early: false,
         });
     }
     let blocksize = inend - instart;
@@ -1757,6 +1971,7 @@ fn lz77_optimal(
 
     let mut iterations_without_improvement: u64 = 0;
     let mut finish_requested = false;
+    let mut finished_by_ckpt = false;
 
     loop {
         // Check cooperative cancellation
@@ -1803,6 +2018,14 @@ fn lz77_optimal(
             // Build full store only on improvement (needed for block splitting later)
             outputstore.reset();
             outputstore.store_from_path(in_data, instart, &path_buf);
+            if let Some(c) = ckpt.as_mut() {
+                summarize_litlen_slice(
+                    &outputstore.litlens,
+                    c.static_codes,
+                    &mut huff_scratch,
+                    &mut c.per_block_chunks[c.block_index],
+                );
+            }
             if soft(stop.check())?.is_none() {
                 break;
             }
@@ -1827,6 +2050,32 @@ fn lz77_optimal(
                 && completed_iterations >= iterations.div_ceil(2)
             {
                 finish_requested = true;
+            }
+        }
+
+        if let Some(c) = ckpt.as_mut() {
+            let cur_bits = total_chunks_bits(c.per_block_chunks, c.session.is_last_segment);
+            let deflate_bytes = cur_bits.div_ceil(8) as usize;
+            let kind = super::checkpoint::CheckpointKind::FullOptimal {
+                input: in_data,
+                completed_litlens: c.completed_litlens,
+                completed_splits: c.completed_splits,
+                current_litlens: Some(&outputstore.litlens),
+                seed_litlens: c.seed_litlens,
+                remaining_seed_splits: c.remaining_seed_splits,
+                static_codes: c.static_codes,
+            };
+            if c.session.deliver(
+                kind,
+                cur_bits,
+                Some(cur_bits),
+                deflate_bytes,
+                true,
+                c.block_index,
+                c.num_blocks,
+            )? {
+                finished_by_ckpt = true;
+                break;
             }
         }
 
@@ -1872,6 +2121,39 @@ fn lz77_optimal(
                     if ultra_cost < best_exact {
                         outputstore.reset();
                         outputstore.store_from_path(in_data, instart, &path_buf);
+                        if let Some(c) = ckpt.as_mut() {
+                            summarize_litlen_slice(
+                                &outputstore.litlens,
+                                c.static_codes,
+                                &mut huff_scratch,
+                                &mut c.per_block_chunks[c.block_index],
+                            );
+                        }
+                    }
+                    if let Some(c) = ckpt.as_mut() {
+                        let cur_bits =
+                            total_chunks_bits(c.per_block_chunks, c.session.is_last_segment);
+                        let deflate_bytes = cur_bits.div_ceil(8) as usize;
+                        let kind = super::checkpoint::CheckpointKind::FullOptimal {
+                            input: in_data,
+                            completed_litlens: c.completed_litlens,
+                            completed_splits: c.completed_splits,
+                            current_litlens: Some(&outputstore.litlens),
+                            seed_litlens: c.seed_litlens,
+                            remaining_seed_splits: c.remaining_seed_splits,
+                            static_codes: c.static_codes,
+                        };
+                        if c.session.deliver(
+                            kind,
+                            cur_bits,
+                            Some(cur_bits),
+                            deflate_bytes,
+                            true,
+                            c.block_index,
+                            c.num_blocks,
+                        )? {
+                            finished_by_ckpt = true;
+                        }
                     }
                 }
             }
@@ -1906,6 +2188,7 @@ fn lz77_optimal(
     Ok(OptimalParses {
         best: outputstore,
         standard: standard_store,
+        finished_early: finished_by_ckpt,
     })
 }
 
@@ -2014,6 +2297,7 @@ pub(crate) fn compress_full_optimal(
     static_codes: &DeflateCodes,
     is_final: bool,
     ctl: super::budget::Control<'_>,
+    mut ckpt: Option<&mut super::checkpoint::CheckpointSession<'_>>,
 ) -> Result<(), CompressionError> {
     if input.is_empty() {
         return Ok(());
@@ -2047,6 +2331,60 @@ pub(crate) fn compress_full_optimal(
     seed_lz_boundaries.extend(seed_lz_splitpoints);
     seed_lz_boundaries.push(seed_store.size());
 
+    let num_blocks = boundaries.len() - 1;
+    let mut huff_scratch = HuffmanScratch::new();
+    let mut per_block_chunks: Vec<Vec<ChunkBitSummary>> = Vec::new();
+    let mut completed_splits: Vec<usize> = Vec::new();
+
+    if let Some(session) = ckpt.as_deref_mut() {
+        per_block_chunks.resize_with(num_blocks, Vec::new);
+        for (bi, w) in seed_lz_boundaries.windows(2).enumerate() {
+            summarize_litlen_slice(
+                &seed_store.litlens[w[0]..w[1]],
+                static_codes,
+                &mut huff_scratch,
+                &mut per_block_chunks[bi],
+            );
+        }
+        let seed_bits = total_chunks_bits(&per_block_chunks, session.is_last_segment);
+        let deflate_bytes = seed_bits.div_ceil(8) as usize;
+        let kind = super::checkpoint::CheckpointKind::FullOptimal {
+            input,
+            completed_litlens: &[],
+            completed_splits: &[0],
+            current_litlens: None,
+            seed_litlens: &seed_store.litlens,
+            remaining_seed_splits: &seed_lz_boundaries,
+            static_codes,
+        };
+        if session.deliver(
+            kind,
+            seed_bits,
+            Some(seed_bits),
+            deflate_bytes,
+            false,
+            0,
+            num_blocks,
+        )? {
+            encode_full_optimal_blocks(
+                os,
+                input,
+                &[],
+                &[0],
+                None,
+                &seed_store.litlens,
+                &seed_lz_boundaries,
+                static_codes,
+                &mut huff_scratch,
+                is_final,
+            );
+            ctl.advance(input.len());
+            return Ok(());
+        }
+        completed_splits.reserve(num_blocks + 1);
+        completed_splits.push(0);
+    }
+
     // Phase 2: LZ77-optimize each block and concatenate
     let keep_standard = cfg.peak_scoring && byte_splitpoints.len() > 1 && cfg.iterations >= 56;
     let mut combined_lz77 = Lz77Store::with_capacity(input.len());
@@ -2066,6 +2404,18 @@ pub(crate) fn compress_full_optimal(
             seed_lz_boundaries[block_index + 1],
         );
 
+        let block_ckpt = ckpt.as_deref_mut().map(|session| FullOptBlockCkpt {
+            session,
+            block_index,
+            num_blocks,
+            completed_litlens: &combined_lz77.litlens,
+            completed_splits: &completed_splits,
+            seed_litlens: &seed_store.litlens,
+            remaining_seed_splits: &seed_lz_boundaries[block_index + 1..],
+            per_block_chunks: &mut per_block_chunks,
+            static_codes,
+        });
+
         let parses = lz77_optimal(
             input,
             block_start,
@@ -2075,12 +2425,34 @@ pub(crate) fn compress_full_optimal(
             keep_standard,
             Some(&seed),
             stop,
+            block_ckpt,
         )?;
+
+        if parses.finished_early {
+            encode_full_optimal_blocks(
+                os,
+                input,
+                &combined_lz77.litlens,
+                &completed_splits,
+                Some(&parses.best.litlens),
+                &seed_store.litlens,
+                &seed_lz_boundaries[block_index + 1..],
+                static_codes,
+                &mut huff_scratch,
+                is_final,
+            );
+            ctl.advance(input.len() - block_start);
+            return Ok(());
+        }
 
         // Append to combined store
         combined_lz77
             .litlens
             .extend_from_slice(&parses.best.litlens);
+
+        if !completed_splits.is_empty() {
+            completed_splits.push(combined_lz77.size());
+        }
 
         // Record split point (all but last block)
         if block_end < input.len() {
@@ -2101,7 +2473,6 @@ pub(crate) fn compress_full_optimal(
     let consider_single =
         !lz77_splitpoints.is_empty() && input.len() <= super::SOFT_MAX_BLOCK_LENGTH;
     let consider_resplit = cfg.phase3_resplit && (npoints >= 1 || cfg.peak_scoring);
-    let mut huff_scratch = HuffmanScratch::new();
     if (consider_single || consider_resplit) && soft(stop.check())?.is_some() {
         let mut splitpoints2 = Vec::with_capacity(npoints);
         let has_resplit = if consider_resplit {
@@ -2257,6 +2628,9 @@ pub(crate) fn compress_full_optimal(
         )?;
         byte_offset += block_byte_len;
     }
+    if let Some(session) = ckpt {
+        session.blocks_done_final = block_ranges.len().max(1);
+    }
     Ok(())
 }
 
@@ -2320,7 +2694,6 @@ fn flush_lz77_block(
     is_final_block: bool,
     stop: Option<&dyn enough::Stop>,
 ) -> Result<(), CompressionError> {
-    const MAX_ITEMS_PER_BLOCK: usize = 1 << 22;
     if store.size() > MAX_ITEMS_PER_BLOCK {
         let mut item_start = 0usize;
         let mut byte_offset = block_start;
@@ -2736,7 +3109,17 @@ mod tests {
     fn lz77_optimal_polls_inside_dp_pass() {
         let data: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
         let stop = FailAfter::new(60, enough::StopReason::Cancelled);
-        let res = super::lz77_optimal(&data, 0, data.len(), 8, false, false, None, Some(&stop));
+        let res = super::lz77_optimal(
+            &data,
+            0,
+            data.len(),
+            8,
+            false,
+            false,
+            None,
+            Some(&stop),
+            None,
+        );
         assert!(
             matches!(
                 res,
@@ -2755,9 +3138,19 @@ mod tests {
     fn lz77_optimal_timeout_returns_covering_store() {
         let data: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
         let stop = FailAfter::new(40, enough::StopReason::TimedOut);
-        let store = super::lz77_optimal(&data, 0, data.len(), 8, false, false, None, Some(&stop))
-            .expect("timeout must return best-so-far")
-            .best;
+        let store = super::lz77_optimal(
+            &data,
+            0,
+            data.len(),
+            8,
+            false,
+            false,
+            None,
+            Some(&stop),
+            None,
+        )
+        .expect("timeout must return best-so-far")
+        .best;
         let covered: usize = store.litlens.iter().map(|ll| ll.size()).sum();
         assert_eq!(covered, data.len(), "best-so-far store has gaps");
     }

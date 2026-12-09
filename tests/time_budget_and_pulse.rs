@@ -931,3 +931,86 @@ fn granular_effort_progression_three_decoder_parity_and_png_identity() {
         );
     }
 }
+
+#[test]
+fn error_display_source_time_budget_debug_and_long_hc_windows() {
+    use core::error::Error;
+    use zenflate::AsStopReason;
+    use zenflate::{DecompressionError, StreamError};
+
+    // Exercise Display / Error::source / AsStopReason across all variants.
+    for err in [
+        CompressionError::InsufficientSpace,
+        CompressionError::Stopped(StopReason::Cancelled),
+    ] {
+        assert!(!err.to_string().is_empty());
+    }
+    for err in [
+        DecompressionError::BadData,
+        DecompressionError::InvalidHeader,
+        DecompressionError::ChecksumMismatch,
+        DecompressionError::InsufficientSpace,
+        DecompressionError::OutputLimitExceeded,
+        DecompressionError::StallLimitExceeded,
+        DecompressionError::Stopped(StopReason::TimedOut),
+    ] {
+        assert!(!err.to_string().is_empty());
+    }
+    let io_err = std::io::Error::other("synthetic io error");
+    let stream_src: StreamError<std::io::Error> = StreamError::Source(io_err);
+    assert!(stream_src.to_string().contains("synthetic io error"));
+    assert!(stream_src.source().is_some());
+    assert_eq!(stream_src.as_stop_reason(), None);
+
+    let stream_dec: StreamError<std::io::Error> =
+        StreamError::Decompress(DecompressionError::BadData);
+    assert!(!stream_dec.to_string().is_empty());
+    assert!(stream_dec.source().is_some());
+    assert_eq!(stream_dec.as_stop_reason(), None);
+
+    // Exercise TimeBudget Debug (native & custom), StripCompressor budget setters,
+    // and StripDecoder peek / into_inner.
+    let native_tb = TimeBudget::new(Duration::from_millis(25));
+    assert!(format!("{native_tb:?}").contains("native"));
+    let custom_tb = TimeBudget::with_clock(Duration::from_millis(25), || Duration::ZERO);
+    assert!(format!("{custom_tb:?}").contains("custom"));
+
+    let mut sc = StripCompressor::new(CompressionLevel::png(12));
+    assert!(sc.time_budget().is_none());
+    sc.set_time_budget(Some(native_tb));
+    assert!(sc.time_budget().is_some());
+    sc.set_time_budget(None);
+    assert!(sc.time_budget().is_none());
+
+    let strip_in = mixed_payload(8 * 1024, 0x3344_5566);
+    let mut strip_out = vec![0u8; StripCompressor::bound(strip_in.len())];
+    let header = sc.zlib_header();
+    let sn = sc
+        .compress(&strip_in, true, &mut strip_out, Unstoppable)
+        .unwrap();
+    let mut full_zlib = header.to_vec();
+    full_zlib.extend_from_slice(&strip_out[..sn]);
+    full_zlib.extend_from_slice(&zenflate::adler32(1, &strip_in).to_be_bytes());
+    let mut sd = zenflate::png::StripDecoder::new(&full_zlib[..], true, 32 * 1024);
+    let _ = sd.fill().unwrap();
+    assert!(!sd.peek().is_empty());
+    let _src = sd.into_inner();
+
+    // Exercise >32 KiB multi-window packed hash-chain matchfinder paths across
+    // libdeflate, generic lazy, and PNG modes.
+    let long_data = mixed_payload(96 * 1024, 0x7788_99AA);
+    for level in [
+        CompressionLevel::libdeflate(5),
+        CompressionLevel::libdeflate(7),
+        CompressionLevel::new(11),
+        CompressionLevel::new(15),
+        CompressionLevel::png(12),
+    ] {
+        let mut c = Compressor::new(level);
+        let mut out = vec![0u8; Compressor::zlib_compress_bound(long_data.len())];
+        let n = c
+            .zlib_compress_with_pulse(&long_data, &mut out, &zenflate::NoPulse)
+            .unwrap();
+        verify_three_decoders_zlib(&out[..n], &long_data, &format!("long_hc({level:?})"));
+    }
+}

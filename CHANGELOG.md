@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### QUEUED BREAKING CHANGES
+
+(none)
+
+## [0.5.1] - 2026-12-08
+
 ### Added
 
 - Add cooperative `TimeBudget` (`Compressor::with_time_budget`,
@@ -16,11 +22,20 @@
   and count-only `deflate_scan_with_pulse` / `zlib_scan_with_pulse`.
 - Implement `enough::AsStopReason` on `CompressionError`, `DecompressionError`,
   `StreamError`, and `ScanError`.
+- Add zero-overhead-when-unused lazy progressive checkpoint callbacks
+  (`Checkpoint`, `CheckpointAction`) on `Compressor`
+  (`{deflate,zlib,gzip}_compress_with_checkpoint`) and `png::StripCompressor`
+  (`compress_with_checkpoint`, `compress_with_history_and_checkpoint`),
+  offering O(1) size/stagnation inspection (`deflate_bytes`, `zlib_bytes`,
+  `gzip_bytes`, `exact_bits`, `improved`, `stagnant_passes`), on-demand
+  serialization (`write_deflate_to`, `write_zlib_to`, `write_zlib_with_adler32`,
+  `write_gzip_to`), and bit-exact early finalization (`Finish`) or pruning
+  (`Cancel`) for parallel PNG filter co-optimization.
 
 ### Changed
 
-- Reduce full-optimal encode time in the match-cost loop and Huffman header
-  search while preserving parse costs and tie order.
+- All builds now forbid unsafe code. Existing Cargo manifests can continue
+  enabling `unchecked`, which is a deprecated compatibility flag.
 - Make `Turbo` efforts `1..=4` progressive via distinct skip-update limits
   (`3/8/16/48`) instead of producing identical output across `e1..=4`.
 - Separate byte-identical `CompressionLevel::libdeflate(10..=12)` from native
@@ -32,17 +47,8 @@
   dual-scored standard Zopfli search trajectory paired with expanded 32-combo
   precode/multi-strategy Huffman selection, 8-combo auto-type block splitting,
   small-block fixed-Huffman DP re-optimization, and a runs-only guard.
-
-### QUEUED BREAKING CHANGES
-
-(none)
-
-## [0.5.1]
-
-### Changed
-
-- All builds now forbid unsafe code. Existing Cargo manifests can continue
-  enabling `unchecked`, which is a deprecated compatibility flag.
+- Reduce full-optimal encode time in the match-cost loop, memory-bounded match
+  cache, and Huffman header search while preserving parse costs and tie order.
 - Speed up distance decoding for large whole-buffer inputs on Apple Silicon.
 - Reduce distance extra-bit decoding work in the large AVX-512 inflate path.
 - Reduce first-call allocation and speed up greedy and lazy compression
