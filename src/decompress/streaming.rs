@@ -1463,7 +1463,13 @@ impl<S: InputSource> StreamDecompressor<S> {
                         refill_bits_fast(&mut bitbuf, &mut bitsleft, input, &mut in_pos);
                         entry = table_lookup(litlen_table, bitbuf & litlen_tablemask);
 
-                        super::fastloop_match_copy(buf, out_pos, out_pos - offset, length, offset);
+                        super::fastloop_match_copy::<false>(
+                            buf,
+                            out_pos,
+                            out_pos - offset,
+                            length,
+                            offset,
+                        );
                         out_pos += length;
 
                         if in_pos >= in_fastloop_end || out_pos >= out_fastloop_end {

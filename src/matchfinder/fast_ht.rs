@@ -77,7 +77,7 @@ impl<'a> FastHtMatchfinder<'a> {
         nice_len: u32,
         next_hash: &mut u32,
     ) -> (u32, u32) {
-        use crate::fast_bytes::{load_u32_le, prefetch};
+        use crate::fast_bytes::load_u32_le;
 
         debug_assert!(max_len >= FAST_HT_REQUIRED_NBYTES);
 
@@ -98,7 +98,6 @@ impl<'a> FastHtMatchfinder<'a> {
         // The caller supplies at least five bytes, enough for both hashes.
         let lookahead = &input[in_next..in_next + FAST_HT_REQUIRED_NBYTES as usize];
         *next_hash = lz_hash(load_u32_le(lookahead, 1), FAST_HT_HASH_ORDER);
-        prefetch(&self.hash_tab[*next_hash as usize]);
         let seq = load_u32_le(lookahead, 0);
 
         // 2-entry hand-unrolled search (same as HtMatchfinder)
@@ -171,7 +170,7 @@ impl<'a> FastHtMatchfinder<'a> {
         count: u32,
         next_hash: &mut u32,
     ) {
-        use crate::fast_bytes::{load_u32_le, prefetch};
+        use crate::fast_bytes::load_u32_le;
 
         if count == 0 {
             return;
@@ -203,7 +202,6 @@ impl<'a> FastHtMatchfinder<'a> {
                 remaining -= 1;
                 hash = lz_hash(load_u32_le(input, pos), FAST_HT_HASH_ORDER) as usize;
             }
-            prefetch(&self.hash_tab[hash]);
             *next_hash = hash as u32;
         } else {
             // Long skip: update at start, middle, and end only
@@ -228,7 +226,6 @@ impl<'a> FastHtMatchfinder<'a> {
             // Compute next_hash for the position after the skip
             let after_pos = in_next + count as usize;
             *next_hash = lz_hash(load_u32_le(input, after_pos), FAST_HT_HASH_ORDER);
-            prefetch(&self.hash_tab[*next_hash as usize]);
         }
     }
 }

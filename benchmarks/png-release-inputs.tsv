@@ -1,0 +1,10 @@
+case	image_id	width	height	bit_depth	path	filtered_sha256
+web-8297	8297	375	667	8	8100-lilith-web-screenshots/375x667/8297_web-screenshots_nasa-missions_dpr1_page2_375x667.sdr.png	c4e0d524973cae4df572dfba85f3a79e4121b701793df52f6538a4a99fb6bf75
+mobile-8009	8009	1080	2520	8	8000-lilith-mobile-screenshots/8009_mobile-screenshots_yellowstone-national-park_screenshot-20260526-070456-maps_1080x2520.sdr.png	29bffae8e412386e805b6026acd5b8f4cfa244d79f089e6604d5a66aa268cafc
+mobile-8030	8030	1968	2184	8	8000-lilith-mobile-screenshots/8030_mobile-screenshots_seaside-viewpoint-pic_screenshot-20260526-073431-photos_1968x2184.sdr.png	1bf0206511d61de5523c6b82fd3c98b2bd5540cecde5588602fa7429e5bf7caa
+photo-1549	1549	1079	1440	8	1400-lilith-nature/1549_nature_ocean-sunset-sailboat_screenshot-20260526-073037-photos_1079x1440.sdr.png	a6fd41d9e3213a207e1a4120ace87fa8a1c14829088ef1f951ae208b9986a9b9
+scan-6819	6819	2040	3000	8	6800-ia-scans-manuscript-text/6819_scans-text_owenjones-en-essay_p0047_2040x3000.sdr.png	684ec9875f91c8093ff5faf4282b9719c6baf28e550ba401f84e938739266b2f
+clipart-9077	9077	1024	1024	8	9000-lilith-ai-clipart/9077_gen_clipart_tiny-shiba-sticker_1024x1024.sdr.png	a6af76570d9449b26ab912547818e677ef9200ede926f818e76ce22575ddb063
+plot-7089	7089	1024	1024	8	7000-lilith-plots/polygons/7089_plots_line-polygons-00240-s51df1e6b_1024x1024.sdr.png	4017847c361bdfd0975bca0e03c9b2e408a67c1886ca06aef2c6dfd8c1220cb5
+hdr-1231	1231	4000	2252	16	1200-lilith-interiors/1231_interiors_tiled-arched-interior_casa-batllo-barcelona_zfold7_iso640-f2p2_20260315-211323_4000x2252.hdr.png	8b990ab1f25c2aa0964c139f104377b5c422620939e8e71b7ad5495d02435d97
+hdr-1232	1232	3000	4000	16	1200-lilith-interiors/1232_interiors_stained-glass-windows_sagrada-familia-barcelona_zfold7_iso400-f1p7_20260317-144409_3000x4000.hdr.png	7ec8f06673fb18f427316f209a11442a0ab77a6b69d93414452c554e211e9f04

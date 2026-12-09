@@ -4,8 +4,7 @@
 /// miniz_oxide (1-9), and fdeflate (single level, PNG-optimized).
 ///
 /// Usage:
-///   cargo run --release --features unchecked --example strategy_bench
-///   cargo run --release --example strategy_bench              # safe mode
+///   cargo run --release --example strategy_bench
 use std::time::Instant;
 
 // ---------------------------------------------------------------------------

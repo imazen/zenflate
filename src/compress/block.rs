@@ -13,16 +13,16 @@ use super::huffman::{
     optimize_huffman_for_rle_zop,
 };
 use super::katajainen::HuffmanScratch;
-use super::near_optimal::{OPTIMUM_LEN_MASK, OPTIMUM_OFFSET_SHIFT, OptimumNode};
+use super::near_optimal::{OPTIMUM_LEN_MASK, OPTIMUM_OFFSET_SHIFT};
 use super::sequences::Sequence;
 
 /// Source of output items for block flushing.
 pub(crate) enum BlockOutput<'a> {
     /// Traditional sequence-based output (greedy/lazy/fastest).
     Sequences(&'a [Sequence]),
-    /// Near-optimal output: walk optimum_nodes directly.
+    /// Near-optimal output: walk the optimum items directly.
     Optimum {
-        nodes: &'a [OptimumNode],
+        items: &'a [u32],
         block_length: usize,
         offset_slot_full: &'a [u8],
     },
@@ -1271,13 +1271,13 @@ fn flush_block_inner(
             }
         }
         BlockOutput::Optimum {
-            nodes,
+            items,
             block_length: bl,
             offset_slot_full,
         } => {
             let mut cur_idx = 0;
             while cur_idx < bl {
-                let item = nodes[cur_idx].item;
+                let item = items[cur_idx];
                 let length = item & OPTIMUM_LEN_MASK;
                 let offset = item >> OPTIMUM_OFFSET_SHIFT;
 

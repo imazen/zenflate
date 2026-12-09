@@ -4,8 +4,8 @@ Pure Rust DEFLATE/zlib/gzip compression and decompression.
 
 ## Architecture
 - Built on libdeflate's core algorithms, extended with Zopfli-style optimal parsing, multi-strategy Huffman optimization, and original matchfinder designs
-- Safe Rust (forbid(unsafe_code) by default)
-- Deprecated opt-in `unchecked` feature for bounds-check elimination in hot paths
+- Safe Rust in every build (`#![forbid(unsafe_code)]`)
+- Deprecated `unchecked` compatibility flag with no effect on the implementation
 - SIMD via archmage/magetypes
 - Side-by-side testing against C via `libdeflater` crate
 
@@ -18,7 +18,7 @@ Pure Rust DEFLATE/zlib/gzip compression and decompression.
 - `src/checksum/` — Adler-32 and CRC-32 (scalar + SIMD)
 - `src/decompress/` — Decompression (bitstream reader, Huffman tables, inflate loop, streaming)
 - `src/compress/` — Compression (bitstream writer, Huffman construction, block flushing, strategies)
-- `src/fast_bytes.rs` — Unchecked byte load/store helpers (cfg-gated)
+- `src/fast_bytes.rs` — Safe little-endian byte load and store helpers
 - `src/matchfinder/` — Hash table, hash chain, binary tree matchfinders
 - `src/decompress/mod.rs` — gzip/zlib wrappers integrated into Decompressor
 

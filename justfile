@@ -9,7 +9,7 @@ test:
 conformance-full:
     ZENFLATE_CONFORMANCE=full cargo test --release --test conformance
 
-# Run all tests with unchecked bounds elimination
+# Run all tests with the deprecated compatibility feature
 test-unchecked:
     cargo test --features unchecked
 
@@ -30,7 +30,7 @@ check-features:
 bench:
     cargo bench
 
-# Run all benchmarks with unchecked bounds elimination
+# Run all benchmarks with the deprecated compatibility feature
 bench-unchecked:
     cargo bench --features unchecked
 

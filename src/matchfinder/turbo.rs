@@ -70,7 +70,7 @@ impl TurboMatchfinder {
         nice_len: u32,
         next_hash: &mut u32,
     ) -> (u32, u32) {
-        use crate::fast_bytes::{load_u32_le, prefetch};
+        use crate::fast_bytes::load_u32_le;
 
         debug_assert!(max_len >= TURBO_REQUIRED_NBYTES);
 
@@ -88,10 +88,9 @@ impl TurboMatchfinder {
 
         let hash = *next_hash as usize;
 
-        // Precompute next hash and prefetch
+        // Precompute next hash
         if in_next + 5 <= input.len() {
             *next_hash = lz_hash(load_u32_le(input, in_next + 1), TURBO_HASH_ORDER);
-            prefetch(&self.hash_tab[*next_hash as usize]);
         }
 
         // Load 4 bytes at current position for quick comparison
@@ -131,7 +130,7 @@ impl TurboMatchfinder {
         count: u32,
         next_hash: &mut u32,
     ) {
-        use crate::fast_bytes::{load_u32_le, prefetch};
+        use crate::fast_bytes::load_u32_le;
 
         if count == 0 {
             return;
@@ -164,7 +163,6 @@ impl TurboMatchfinder {
                     hash = lz_hash(load_u32_le(input, pos), TURBO_HASH_ORDER) as usize;
                 }
             }
-            prefetch(&self.hash_tab[hash]);
             *next_hash = hash as u32;
         } else {
             // Long skip: update at start, middle, and end only
@@ -190,7 +188,6 @@ impl TurboMatchfinder {
             let after_pos = in_next + count as usize;
             if after_pos + 4 <= in_end {
                 *next_hash = lz_hash(load_u32_le(input, after_pos), TURBO_HASH_ORDER);
-                prefetch(&self.hash_tab[*next_hash as usize]);
             }
         }
     }

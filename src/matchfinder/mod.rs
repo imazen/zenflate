@@ -9,8 +9,6 @@ pub(crate) mod bt;
 pub(crate) mod fast_ht;
 pub(crate) mod hc;
 pub(crate) mod ht;
-#[cfg(feature = "unchecked")]
-pub(crate) mod raw;
 pub(crate) mod turbo;
 
 /// Matchfinder window order (log2 of window size).

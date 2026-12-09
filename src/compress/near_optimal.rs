@@ -55,23 +55,27 @@ const MAX_BLOCK_LENGTH: usize = {
     if a > b { a } else { b }
 };
 
-/// Bit shift for offset in OptimumNode.item.
+/// Bit shift for the offset in an optimum item.
 pub(crate) const OPTIMUM_OFFSET_SHIFT: u32 = 9;
 
-/// Mask for length in OptimumNode.item.
+/// Mask for the length in an optimum item.
 pub(crate) const OPTIMUM_LEN_MASK: u32 = (1 << OPTIMUM_OFFSET_SHIFT) - 1;
 
 /// Total match cache allocation size.
 const MATCH_CACHE_ALLOC_SIZE: usize =
     MATCH_CACHE_LENGTH + MAX_MATCHES_PER_POS + DEFLATE_MAX_MATCH_LEN as usize - 1;
 
-/// Number of optimum nodes: one per position, a sentinel, and a full match
-/// length past the largest block so the DP can view a fixed
-/// `DP_AHEAD`-node window at every position.
-const OPTIMUM_NODES_SIZE: usize = MAX_BLOCK_LENGTH + 1 + DP_AHEAD;
-
-/// Nodes a match from one position can reach (lengths 0..=258).
+const MIN_MATCH: usize = DEFLATE_MIN_MATCH_LEN as usize;
 const DP_AHEAD: usize = DEFLATE_MAX_MATCH_LEN as usize + 1;
+const _: () = assert!(DP_AHEAD - MIN_MATCH == 1 << u8::BITS);
+
+/// Include seven trailing lanes so an eight-lane load can start at any
+/// match length. The reduction masks out lanes beyond the requested range.
+const COST_VECTOR_PADDING: usize = 7;
+const COST_WINDOW: usize = DP_AHEAD - MIN_MATCH + COST_VECTOR_PADDING;
+
+/// Allocate room past the largest block for one full lookahead window.
+const SUFFIX_COSTS_SIZE: usize = MAX_BLOCK_LENGTH + 1 + DP_AHEAD + COST_VECTOR_PADDING;
 
 /// Size of the full offset-to-slot table: indexed by a `u16` offset, so the
 /// DP's lookups need no bounds checks (offsets above 32768 never occur).
@@ -80,35 +84,16 @@ const OFFSET_SLOT_FULL_SIZE: usize = 1 << 16;
 /// Size of the match length frequency tables.
 const MATCH_LEN_FREQ_SIZE: usize = DEFLATE_MAX_MATCH_LEN as usize + 1;
 
-// Always use Vec for large tables. The `unchecked` feature controls access
-// patterns (get_unchecked, raw pointers) not storage layout. Vec data is
-// contiguous per-field, which is what matters — the hot loops access one
-// table at a time, not across tables.
 type MatchCacheTab = Vec<LzMatch>;
-type OptimumNodesTab = Vec<OptimumNode>;
 type OffsetSlotFullTab = Vec<u8>;
 type MatchLenFreqTab = Vec<u32>;
 
 // ---- Data structures ----
 
-/// A node in the optimal parsing graph.
-///
-/// For each position in the block, stores the cost to reach the end
-/// and the best literal/match choice (encoded in `item`).
-///
-/// `item` encoding:
-/// - Literal: `(literal_byte << OPTIMUM_OFFSET_SHIFT) | 1`
-/// - Match: `(offset << OPTIMUM_OFFSET_SHIFT) | length`
-#[derive(Clone, Copy, Default)]
-pub(crate) struct OptimumNode {
-    pub cost_to_end: u32,
-    pub item: u32,
-}
-
 /// Cost model for the near-optimal parser.
 ///
 /// Costs are in BIT_COST units (fixed-point with 4 fractional bits).
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct DeflateCosts {
     /// Cost to output each possible literal (0..255).
     pub literal: [u32; DEFLATE_NUM_LITERALS as usize],
@@ -171,7 +156,11 @@ pub(crate) struct NearOptimalState {
     /// Cached matches for the current block.
     pub match_cache: MatchCacheTab,
     /// Optimum nodes for the DP graph.
-    pub optimum_nodes: OptimumNodesTab,
+    /// Previous winning parse, using the same layout as `path_work`.
+    saved_path: Vec<u32>,
+    /// Holds suffix costs during the backwards walk and items after the walk.
+    /// The items start at `DP_AHEAD`.
+    path_work: Vec<u32>,
     /// Current cost model.
     pub costs: DeflateCosts,
     /// Saved cost model (from the best optimization pass).
@@ -207,7 +196,8 @@ impl NearOptimalState {
         let mut s = Box::new(Self {
             bt_mf: BtMatchfinder::new(),
             match_cache: alloc::vec![LzMatch::default(); MATCH_CACHE_ALLOC_SIZE],
-            optimum_nodes: alloc::vec![OptimumNode::default(); OPTIMUM_NODES_SIZE],
+            saved_path: alloc::vec![0; SUFFIX_COSTS_SIZE],
+            path_work: alloc::vec![0; SUFFIX_COSTS_SIZE],
             costs: DeflateCosts::default(),
             costs_saved: DeflateCosts::default(),
             offset_slot_full: alloc::vec![0u8; OFFSET_SLOT_FULL_SIZE],
@@ -331,17 +321,12 @@ static DEFAULT_LITLEN_COSTS: [DefaultLitlenCosts; 3] = [
 
 /// Choose default literal and length symbol costs based on data characteristics.
 fn choose_default_litlen_costs(
-    freqs: &mut DeflateFreqs,
+    freqs: &DeflateFreqs,
     match_len_freqs: &[u32],
     max_search_depth: u32,
-    block_begin: &[u8],
     block_length: u32,
 ) -> (u32, u32) {
-    // Count distinct literals
-    freqs.litlen[..DEFLATE_NUM_LITERALS as usize].fill(0);
-    for &b in &block_begin[..block_length as usize] {
-        freqs.litlen[b as usize] += 1;
-    }
+    // Count distinct literals from the all-literals parse of this block.
     let cutoff = block_length >> 11;
     let mut num_used_literals = 0u32;
     for &f in &freqs.litlen[..DEFLATE_NUM_LITERALS as usize] {
@@ -471,22 +456,16 @@ fn adjust_costs(
 }
 
 /// Set initial costs for a block.
-pub(crate) fn set_initial_costs(
+fn set_initial_costs(
     ns: &mut NearOptimalState,
-    freqs: &mut DeflateFreqs,
+    freqs: &DeflateFreqs,
     split_stats: &BlockSplitStats,
     max_search_depth: u32,
-    block_begin: &[u8],
     block_length: u32,
     is_first_block: bool,
 ) {
-    let (lit_cost, len_sym_cost) = choose_default_litlen_costs(
-        freqs,
-        &ns.match_len_freqs,
-        max_search_depth,
-        block_begin,
-        block_length,
-    );
+    let (lit_cost, len_sym_cost) =
+        choose_default_litlen_costs(freqs, &ns.match_len_freqs, max_search_depth, block_length);
     if is_first_block {
         set_default_costs(&mut ns.costs, lit_cost, len_sym_cost);
     } else {
@@ -541,9 +520,8 @@ pub(crate) fn set_costs_from_codes(costs: &mut DeflateCosts, codes: &DeflateCode
 // ---- Path finding ----
 
 /// Walk the optimum path and tally symbol frequencies.
-#[cfg(not(feature = "unchecked"))]
 fn tally_item_list(
-    nodes: &[OptimumNode],
+    items: &[u32],
     block_length: u32,
     offset_slot_full: &[u8],
     freqs: &mut DeflateFreqs,
@@ -551,8 +529,8 @@ fn tally_item_list(
     let mut cur_idx = 0usize;
     let end = block_length as usize;
     while cur_idx < end {
-        let length = nodes[cur_idx].item & OPTIMUM_LEN_MASK;
-        let offset = nodes[cur_idx].item >> OPTIMUM_OFFSET_SHIFT;
+        let length = items[cur_idx] & OPTIMUM_LEN_MASK;
+        let offset = items[cur_idx] >> OPTIMUM_OFFSET_SHIFT;
         if length == 1 {
             freqs.litlen[offset as usize] += 1;
         } else {
@@ -561,38 +539,6 @@ fn tally_item_list(
             freqs.offset[offset_slot_full[offset as usize] as usize] += 1;
         }
         cur_idx += length as usize;
-    }
-    freqs.litlen[DEFLATE_END_OF_BLOCK as usize] += 1;
-}
-
-/// Walk the optimum path and tally symbol frequencies (raw-pointer variant).
-#[cfg(feature = "unchecked")]
-fn tally_item_list(
-    nodes: &[OptimumNode],
-    block_length: u32,
-    offset_slot_full: &[u8],
-    freqs: &mut DeflateFreqs,
-) {
-    let nodes_ptr = nodes.as_ptr();
-    let osf_ptr = offset_slot_full.as_ptr();
-    let mut cur_idx = 0usize;
-    let end = block_length as usize;
-    // SAFETY: cur_idx bounded by block_length <= MAX_BLOCK_LENGTH < nodes.len().
-    // offset bounded by DEFLATE_MAX_MATCH_OFFSET < offset_slot_full.len().
-    unsafe {
-        while cur_idx < end {
-            let node = &*nodes_ptr.add(cur_idx);
-            let length = node.item & OPTIMUM_LEN_MASK;
-            let offset = node.item >> OPTIMUM_OFFSET_SHIFT;
-            if length == 1 {
-                freqs.litlen[offset as usize] += 1;
-            } else {
-                let len_slot = LENGTH_SLOT[length as usize] as usize;
-                freqs.litlen[DEFLATE_FIRST_LEN_SYM as usize + len_slot] += 1;
-                freqs.offset[*osf_ptr.add(offset as usize) as usize] += 1;
-            }
-            cur_idx += length as usize;
-        }
     }
     freqs.litlen[DEFLATE_END_OF_BLOCK as usize] += 1;
 }
@@ -699,170 +645,223 @@ fn compute_true_cost_inner(
     cost
 }
 
-/// Find the minimum-cost literal/match path through the block.
-///
-/// Uses backward dynamic programming. After completion, `optimum_nodes[0].item`
-/// starts the optimal path. Also sets freqs and codes from the path.
-#[cfg(not(feature = "unchecked"))]
+/// Find the minimum-cost path, rebuild its codes, and return the modeled cost.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn find_min_cost_path(
-    optimum_nodes: &mut [OptimumNode],
+fn find_min_cost_path(
+    suffix_costs: &mut [u32],
     costs: &DeflateCosts,
-    offset_slot_full: &[u8],
+    offset_slots: &[u8],
     block_length: u32,
     match_cache: &[LzMatch],
     cache_end: usize,
     freqs: &mut DeflateFreqs,
     codes: &mut DeflateCodes,
-) {
-    let end = block_length as usize;
-    optimum_nodes[end].cost_to_end = 0;
-    // Fixed-size views: u16 offsets and lengths clamped to 258 index them
-    // without bounds checks.
-    let offset_slots: &[u8; OFFSET_SLOT_FULL_SIZE] = offset_slot_full[..OFFSET_SLOT_FULL_SIZE]
-        .try_into()
-        .unwrap();
-
-    let mut cache_idx = cache_end;
-    let mut cur_idx = end;
-
-    while cur_idx > 0 {
-        cur_idx -= 1;
-        cache_idx -= 1;
-
-        let num_matches = match_cache[cache_idx].length as usize;
-        let literal = match_cache[cache_idx].offset as u32;
-        let ahead: &[OptimumNode; DP_AHEAD] = optimum_nodes[cur_idx..cur_idx + DP_AHEAD]
-            .try_into()
-            .unwrap();
-
-        // Literal option
-        let mut best_cost = costs.literal[literal as u8 as usize] + ahead[1].cost_to_end;
-        let mut best_item = (literal << OPTIMUM_OFFSET_SHIFT) | 1;
-
-        // Match options
-        if num_matches > 0 {
-            let match_start = cache_idx - num_matches;
-            let mut len = DEFLATE_MIN_MATCH_LEN;
-
-            for m in &match_cache[match_start..cache_idx] {
-                let offset = m.offset as u32;
-                let os_idx = offset_slots[m.offset as usize] as usize;
-                let offset_cost = costs.offset_slot[os_idx % DEFLATE_NUM_OFFSET_SYMS as usize];
-                let max_len = (m.length as u32).min(DEFLATE_MAX_MATCH_LEN);
-
-                loop {
-                    let cost =
-                        offset_cost + costs.length[len as usize] + ahead[len as usize].cost_to_end;
-                    if cost < best_cost {
-                        best_cost = cost;
-                        best_item = len | (offset << OPTIMUM_OFFSET_SHIFT);
-                    }
-                    len += 1;
-                    if len > max_len {
-                        break;
-                    }
-                }
-            }
-            cache_idx -= num_matches;
-        }
-
-        optimum_nodes[cur_idx].item = best_item;
-        optimum_nodes[cur_idx].cost_to_end = best_cost;
-    }
-
-    // Tally frequencies from the optimal path and build codes
+) -> u32 {
+    let slots: &[u8; OFFSET_SLOT_FULL_SIZE] = offset_slots.try_into().unwrap();
+    let cost = packed_min_cost_path(
+        suffix_costs,
+        block_length as usize,
+        costs,
+        slots,
+        &match_cache[..cache_end],
+    );
     freqs.reset();
-    tally_item_list(optimum_nodes, block_length, offset_slot_full, freqs);
+    tally_item_list(&suffix_costs[DP_AHEAD..], block_length, offset_slots, freqs);
     make_huffman_codes(freqs, codes);
+    cost
 }
 
-/// Find the minimum-cost literal/match path (raw-pointer variant).
+/// The packed path-cost representation is based on libdeflate 1.27.
+/// Suffix costs store the low 23 bits of the absolute cost, shifted by nine.
+/// Each length cost includes the low bits encoding its own length, so an
+/// unsigned minimum selects the lowest cost and breaks ties by length.
 ///
-/// Eliminates 3 fat pointers (optimum_nodes, match_cache, offset_slot_full)
-/// from the inner DP loop, freeing 6 registers on x86-64.
-#[cfg(feature = "unchecked")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn find_min_cost_path(
-    optimum_nodes: &mut [OptimumNode],
+/// Whenever the relative cost reaches the threshold, shift the comparison
+/// base toward it. Walking at most one match span as literals keeps every
+/// reachable suffix above the new base. The sentinel past the end is above
+/// this same bound, so an overshooting match can never win.
+fn packed_min_cost_path(
+    suffix_costs: &mut [u32],
+    end: usize,
     costs: &DeflateCosts,
-    offset_slot_full: &[u8],
-    block_length: u32,
+    offset_slots: &[u8; OFFSET_SLOT_FULL_SIZE],
     match_cache: &[LzMatch],
-    cache_end: usize,
-    freqs: &mut DeflateFreqs,
-    codes: &mut DeflateCodes,
-) {
-    let end = block_length as usize;
+) -> u32 {
+    #[cfg(feature = "simd")]
+    {
+        use archmage::prelude::*;
+        attuned!(path_impl(
+            suffix_costs,
+            end,
+            costs,
+            offset_slots,
+            match_cache
+        ))
+    }
+    #[cfg(not(feature = "simd"))]
+    path(
+        suffix_costs,
+        end,
+        costs,
+        offset_slots,
+        match_cache,
+        scalar_min,
+    )
+}
 
-    let nodes_ptr = optimum_nodes.as_mut_ptr();
-    let cache_ptr = match_cache.as_ptr();
-    let osf_ptr = offset_slot_full.as_ptr();
+#[cfg(any(test, not(feature = "simd")))]
+#[inline(always)]
+fn scalar_min(
+    length_costs: &[u32; COST_WINDOW],
+    suffix: &[u32; COST_WINDOW],
+    start: usize,
+    count: usize,
+) -> u32 {
+    let end = start + count;
+    length_costs[start..end]
+        .iter()
+        .zip(&suffix[start..end])
+        .fold(u32::MAX, |best, (&len_cost, &tail_cost)| {
+            best.min(len_cost.wrapping_add(tail_cost))
+        })
+}
 
-    // SAFETY: All indices are bounded by block_length <= MAX_BLOCK_LENGTH
-    // (< optimum_nodes.len()), cache_end <= match_cache.len(), and
-    // offsets <= DEFLATE_MAX_MATCH_OFFSET (< offset_slot_full.len()).
-    // The costs arrays use fixed-size types with known bounds.
-    unsafe {
-        (*nodes_ptr.add(end)).cost_to_end = 0;
-
-        let mut cache_idx = cache_end;
-        let mut cur_idx = end;
-
-        while cur_idx > 0 {
-            cur_idx -= 1;
-            cache_idx -= 1;
-
-            let cache_entry = &*cache_ptr.add(cache_idx);
-            let num_matches = cache_entry.length as usize;
-            let literal = cache_entry.offset as u32;
-
-            // Literal option
-            let mut best_cost = *costs.literal.get_unchecked(literal as usize)
-                + (*nodes_ptr.add(cur_idx + 1)).cost_to_end;
-            (*nodes_ptr.add(cur_idx)).item = (literal << OPTIMUM_OFFSET_SHIFT) | 1;
-
-            // Match options
-            if num_matches > 0 {
-                let mut match_idx = cache_idx - num_matches;
-                let mut len = DEFLATE_MIN_MATCH_LEN;
-
-                loop {
-                    let m = &*cache_ptr.add(match_idx);
-                    let offset = m.offset as u32;
-                    let os_idx = *osf_ptr.add(offset as usize) as usize;
-                    let offset_cost = *costs.offset_slot.get_unchecked(os_idx);
-
-                    loop {
-                        let cost = offset_cost
-                            + *costs.length.get_unchecked(len as usize)
-                            + (*nodes_ptr.add(cur_idx + len as usize)).cost_to_end;
-                        if cost < best_cost {
-                            best_cost = cost;
-                            (*nodes_ptr.add(cur_idx)).item = len | (offset << OPTIMUM_OFFSET_SHIFT);
-                        }
-                        len += 1;
-                        if len > m.length as u32 {
-                            break;
-                        }
-                    }
-
-                    match_idx += 1;
-                    if match_idx == cache_idx {
-                        break;
-                    }
+#[cfg(feature = "simd")]
+#[archmage::attune(_*_t, define(u32x8))]
+fn path_impl(
+    token: Token,
+    suffix_costs: &mut [u32],
+    end: usize,
+    costs: &DeflateCosts,
+    offset_slots: &[u8; OFFSET_SLOT_FULL_SIZE],
+    match_cache: &[LzMatch],
+) -> u32 {
+    path(
+        suffix_costs,
+        end,
+        costs,
+        offset_slots,
+        match_cache,
+        |length_costs, suffix, start, count| {
+            // A valid vector start is one of 256 lengths. Both arrays
+            // include seven extra entries for an unaligned load.
+            let load = |offset: usize| {
+                let i = (start + offset) as u8 as usize;
+                let len = u32x8::load_t(token, length_costs[i..].first_chunk::<8>().unwrap());
+                let tail = u32x8::load_t(token, suffix[i..].first_chunk::<8>().unwrap());
+                len + tail
+            };
+            let mut best = load(0);
+            if count <= 8 {
+                #[repr(align(64))]
+                struct TailMasks([u32; 15]);
+                static MASKS: TailMasks = TailMasks([
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    u32::MAX,
+                    u32::MAX,
+                    u32::MAX,
+                    u32::MAX,
+                    u32::MAX,
+                    u32::MAX,
+                    u32::MAX,
+                ]);
+                best |= u32x8::load_t(token, MASKS.0[8 - count..].first_chunk::<8>().unwrap());
+            } else {
+                // Overlap the final vector to end on the last valid length.
+                let last = count - 8;
+                let mut i = 8;
+                while i < last {
+                    best = best.min(load(i));
+                    i += 8;
                 }
-                cache_idx -= num_matches;
+                best = best.min(load(last));
             }
+            best.to_array().into_iter().min().unwrap()
+        },
+    )
+}
 
-            (*nodes_ptr.add(cur_idx)).cost_to_end = best_cost;
-        }
+#[inline(always)]
+fn path(
+    suffix_costs: &mut [u32],
+    end: usize,
+    costs: &DeflateCosts,
+    offset_slots: &[u8; OFFSET_SLOT_FULL_SIZE],
+    mut match_cache: &[LzMatch],
+    min_score: impl Fn(&[u32; COST_WINDOW], &[u32; COST_WINDOW], usize, usize) -> u32,
+) -> u32 {
+    const MAX_LITERAL_COST: u32 = BIT_COST * DEFLATE_MAX_CODEWORD_LEN;
+    const REBASE_MARGIN: u32 = DEFLATE_MAX_MATCH_LEN * MAX_LITERAL_COST;
+    const REBASE_THRESHOLD: u32 = 1 << 22;
+    const UNREACHABLE: u32 = (REBASE_THRESHOLD / 2) << OPTIMUM_OFFSET_SHIFT;
+
+    suffix_costs[end] = 0;
+    suffix_costs[end + 1..end + DP_AHEAD + COST_VECTOR_PADDING].fill(UNREACHABLE);
+    let mut length_costs = [0; COST_WINDOW];
+    for (i, (&cost, packed)) in costs.length[MIN_MATCH..]
+        .iter()
+        .zip(&mut length_costs)
+        .enumerate()
+    {
+        *packed = (cost << OPTIMUM_OFFSET_SHIFT) | (i + MIN_MATCH) as u32;
     }
 
-    // Tally frequencies from the optimal path and build codes
-    freqs.reset();
-    tally_item_list(optimum_nodes, block_length, offset_slot_full, freqs);
-    make_huffman_codes(freqs, codes);
+    let mut base_cost = 0;
+    let mut best_cost = 0;
+    for pos in (0..end).rev() {
+        let (record, matches) = match_cache.split_last().unwrap();
+        match_cache = matches;
+        let literal = u32::from(record.offset as u8);
+        best_cost += costs.literal[literal as usize];
+        let mut best_item = (literal << OPTIMUM_OFFSET_SHIFT) | 1;
+
+        let count = record.length as usize;
+        if count != 0 {
+            let (remaining, matches) = matches.split_at(matches.len() - count);
+            match_cache = remaining;
+            let suffix = suffix_costs[pos + MIN_MATCH..]
+                .first_chunk::<COST_WINDOW>()
+                .unwrap();
+            let mut start = 0;
+            for m in matches {
+                let slot =
+                    offset_slots[m.offset as usize] as usize % DEFLATE_NUM_OFFSET_SYMS as usize;
+                let distance_cost = costs.offset_slot[slot];
+                debug_assert!((MIN_MATCH..DP_AHEAD).contains(&usize::from(m.length)));
+                let end = usize::from(m.length) + 1 - MIN_MATCH;
+                let score = min_score(&length_costs, suffix, start, end - start);
+                let match_cost = (score >> OPTIMUM_OFFSET_SHIFT) + distance_cost;
+                if match_cost < best_cost {
+                    best_cost = match_cost;
+                    best_item =
+                        (u32::from(m.offset) << OPTIMUM_OFFSET_SHIFT) | (score & OPTIMUM_LEN_MASK);
+                }
+                start = end;
+            }
+        }
+
+        suffix_costs[pos] = (base_cost + best_cost) << OPTIMUM_OFFSET_SHIFT;
+        // The next iteration moves left. This slot is beyond the longest
+        // match at the current position, so no remaining match uses its cost.
+        suffix_costs[pos + DP_AHEAD] = best_item;
+        if best_cost >= REBASE_THRESHOLD {
+            let delta = best_cost - REBASE_MARGIN;
+            base_cost += delta;
+            best_cost = REBASE_MARGIN;
+            let shifted_delta = delta << OPTIMUM_OFFSET_SHIFT;
+            for length_cost in &mut length_costs {
+                *length_cost = length_cost.wrapping_sub(shifted_delta);
+            }
+        }
+    }
+    base_cost + best_cost
 }
 
 // ---- Block optimization ----
@@ -950,25 +949,23 @@ pub(crate) fn optimize_and_flush_block(
     choose_all_literals(block_begin, block_length, freqs, codes);
     let only_lits_cost = compute_true_cost_inner(freqs, codes, use_best_precode);
 
-    // Force the block to end at the desired length (prevent match overshoot)
-    let sentinel_end =
-        (block_length as usize + DEFLATE_MAX_MATCH_LEN as usize).min(ns.optimum_nodes.len() - 1);
-    for node in ns
-        .optimum_nodes
-        .iter_mut()
-        .take(sentinel_end + 1)
-        .skip(block_length as usize)
-    {
-        node.cost_to_end = 0x80000000;
-    }
+    // Use the literal counts before the static trial overwrites them.
+    set_initial_costs(
+        ns,
+        freqs,
+        split_stats,
+        max_search_depth,
+        block_length,
+        is_first_block,
+    );
 
     // Consider static Huffman for small blocks
     let mut static_cost = u32::MAX;
     if block_length <= ns.max_len_to_optimize_static_block {
         ns.costs_saved = ns.costs.clone();
         set_costs_from_codes(&mut ns.costs, static_codes);
-        find_min_cost_path(
-            &mut ns.optimum_nodes,
+        static_cost = find_min_cost_path(
+            &mut ns.path_work,
             &ns.costs,
             &ns.offset_slot_full,
             block_length,
@@ -976,22 +973,10 @@ pub(crate) fn optimize_and_flush_block(
             cache_end,
             freqs,
             codes,
-        );
-        static_cost = ns.optimum_nodes[0].cost_to_end / BIT_COST;
+        ) / BIT_COST;
         static_cost += 7; // end-of-block symbol cost for static
         ns.costs = ns.costs_saved.clone();
     }
-
-    // Initialize costs
-    set_initial_costs(
-        ns,
-        freqs,
-        split_stats,
-        max_search_depth,
-        block_begin,
-        block_length,
-        is_first_block,
-    );
 
     // Increase max passes for high effort levels (not in libdeflate compat mode)
     let max_passes = if libdeflate_compat {
@@ -1014,13 +999,16 @@ pub(crate) fn optimize_and_flush_block(
     let mut checkpoint_costs: Option<DeflateCosts> = None;
     let mut diversification_attempts = 0u32;
     let mut prev_costs: Option<DeflateCosts> = None;
+    let mut saved_path_available = false;
 
+    // Keep the cost for the current path, frequencies and codes together.
+    let mut true_cost;
     // Iterative optimization loop
     loop {
         pass_number += 1;
 
         find_min_cost_path(
-            &mut ns.optimum_nodes,
+            &mut ns.path_work,
             &ns.costs,
             &ns.offset_slot_full,
             block_length,
@@ -1030,7 +1018,7 @@ pub(crate) fn optimize_and_flush_block(
             codes,
         );
 
-        let true_cost = compute_true_cost_inner(freqs, codes, use_best_precode);
+        true_cost = compute_true_cost_inner(freqs, codes, use_best_precode);
 
         if true_cost + ns.min_improvement_to_continue > best_true_cost {
             no_improvement_count += 1;
@@ -1087,7 +1075,7 @@ pub(crate) fn optimize_and_flush_block(
                 ns.costs = cp.clone();
                 // Re-run with checkpoint costs
                 find_min_cost_path(
-                    &mut ns.optimum_nodes,
+                    &mut ns.path_work,
                     &ns.costs,
                     &ns.offset_slot_full,
                     block_length,
@@ -1096,9 +1084,9 @@ pub(crate) fn optimize_and_flush_block(
                     freqs,
                     codes,
                 );
-                let cp_cost = compute_true_cost_inner(freqs, codes, use_best_precode);
-                if cp_cost < best_true_cost {
-                    best_true_cost = cp_cost;
+                true_cost = compute_true_cost_inner(freqs, codes, use_best_precode);
+                if true_cost < best_true_cost {
+                    best_true_cost = true_cost;
                     ns.costs_saved = ns.costs.clone();
                 }
             }
@@ -1148,8 +1136,17 @@ pub(crate) fn optimize_and_flush_block(
         }
 
         num_passes_remaining -= 1;
-        if num_passes_remaining == 0 {
+        // The same cost model produces the same items, frequencies, and codes.
+        // Milestone modes also depend on how many passes were attempted.
+        if num_passes_remaining == 0 || (!use_milestone_rle && ns.costs == ns.costs_saved) {
+            saved_path_available = false;
             break;
+        }
+
+        if !use_milestone_rle {
+            // Keep this winning parse while evaluating the next cost model.
+            core::mem::swap(&mut ns.path_work, &mut ns.saved_path);
+            saved_path_available = true;
         }
     }
 
@@ -1166,7 +1163,7 @@ pub(crate) fn optimize_and_flush_block(
         set_costs_from_codes(&mut rle_costs, &rle_codes);
 
         find_min_cost_path(
-            &mut ns.optimum_nodes,
+            &mut ns.path_work,
             &rle_costs,
             &ns.offset_slot_full,
             block_length,
@@ -1175,9 +1172,9 @@ pub(crate) fn optimize_and_flush_block(
             freqs,
             codes,
         );
-        let rle_true_cost = compute_true_cost_inner(freqs, codes, use_best_precode);
-        if rle_true_cost < best_true_cost {
-            best_true_cost = rle_true_cost;
+        true_cost = compute_true_cost_inner(freqs, codes, use_best_precode);
+        if true_cost < best_true_cost {
+            best_true_cost = true_cost;
             ns.costs_saved = rle_costs;
             set_costs_from_codes(&mut ns.costs, codes);
         }
@@ -1185,7 +1182,6 @@ pub(crate) fn optimize_and_flush_block(
 
     // Choose the best approach
     let used_only_literals = false;
-    let true_cost = compute_true_cost_inner(freqs, codes, use_best_precode);
 
     if only_lits_cost.min(static_cost) < best_true_cost {
         if only_lits_cost < static_cost {
@@ -1223,7 +1219,7 @@ pub(crate) fn optimize_and_flush_block(
             // Static block is best — recompute with static costs
             set_costs_from_codes(&mut ns.costs, static_codes);
             find_min_cost_path(
-                &mut ns.optimum_nodes,
+                &mut ns.path_work,
                 &ns.costs,
                 &ns.offset_slot_full,
                 block_length,
@@ -1236,16 +1232,28 @@ pub(crate) fn optimize_and_flush_block(
     } else if true_cost >= best_true_cost + ns.min_bits_to_use_nonfinal_path {
         // Recover the non-final pass's path
         ns.costs = ns.costs_saved.clone();
-        find_min_cost_path(
-            &mut ns.optimum_nodes,
-            &ns.costs,
-            &ns.offset_slot_full,
-            block_length,
-            &ns.match_cache,
-            cache_end,
-            freqs,
-            codes,
-        );
+        if saved_path_available {
+            core::mem::swap(&mut ns.path_work, &mut ns.saved_path);
+            freqs.reset();
+            tally_item_list(
+                &ns.path_work[DP_AHEAD..],
+                block_length,
+                &ns.offset_slot_full,
+                freqs,
+            );
+            make_huffman_codes(freqs, codes);
+        } else {
+            find_min_cost_path(
+                &mut ns.path_work,
+                &ns.costs,
+                &ns.offset_slot_full,
+                block_length,
+                &ns.match_cache,
+                cache_end,
+                freqs,
+                codes,
+            );
+        }
         set_costs_from_codes(&mut ns.costs, codes);
     }
 
@@ -1274,7 +1282,7 @@ pub(crate) fn optimize_and_flush_block(
         block_begin,
         block_length as usize,
         BlockOutput::Optimum {
-            nodes: &ns.optimum_nodes,
+            items: &ns.path_work[DP_AHEAD..],
             block_length: block_length as usize,
             offset_slot_full: &ns.offset_slot_full,
         },
@@ -1318,4 +1326,168 @@ pub(crate) fn clear_old_stats(split_stats: &mut BlockSplitStats, ns: &mut NearOp
     split_stats.observations.fill(0);
     split_stats.num_observations = 0;
     ns.match_len_freqs.fill(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_path_preserves_ties_and_block_end_across_cost_wrap() {
+        let block_length = 72_000;
+        let match_positions = [20, 34_900, 54_647];
+        let mut suffix_costs = alloc::vec![0; block_length + DP_AHEAD + COST_VECTOR_PADDING];
+        let mut cache = alloc::vec::Vec::with_capacity(block_length + match_positions.len() + 1);
+        let mut costs = DeflateCosts::default();
+        let common_literal = b'a';
+        let literal_cost = DEFLATE_MAX_CODEWORD_LEN * BIT_COST;
+        costs.literal.fill(literal_cost);
+        costs.literal[common_literal as usize] = BIT_COST;
+        costs.offset_slot.fill(BIT_COST);
+        for (length, cost) in costs.length.iter_mut().enumerate().skip(MIN_MATCH) {
+            // Every available length has the same cost when the rest of the
+            // positions in its span would be literals.
+            *cost = (length - MIN_MATCH) as u32 * BIT_COST;
+        }
+
+        for position in 0..block_length {
+            let has_match = match_positions.contains(&position) || position == block_length - 2;
+            if has_match {
+                cache.push(LzMatch {
+                    length: 14,
+                    offset: 1,
+                });
+            }
+            let literal = if match_positions
+                .iter()
+                .any(|&start| (start..start + 14).contains(&position))
+            {
+                common_literal
+            } else {
+                b'z'
+            };
+            cache.push(LzMatch {
+                length: u16::from(has_match),
+                offset: u16::from(literal),
+            });
+        }
+
+        let offset_slots = crate::matchfinder::boxed_array::<_, OFFSET_SLOT_FULL_SIZE>(0);
+        let cost = packed_min_cost_path(
+            &mut suffix_costs,
+            block_length,
+            &costs,
+            &offset_slots,
+            &cache,
+        );
+        let items = &suffix_costs[DP_AHEAD..];
+        let expensive_literals = block_length - 14 * match_positions.len();
+        let cheap_literals = (14 - MIN_MATCH) * match_positions.len();
+        assert_eq!(
+            cost,
+            expensive_literals as u32 * literal_cost
+                + (cheap_literals + match_positions.len()) as u32 * BIT_COST
+        );
+        for position in match_positions {
+            assert_eq!(
+                items[position],
+                (1 << OPTIMUM_OFFSET_SHIFT) | MIN_MATCH as u32
+            );
+        }
+        assert_eq!(items[block_length - 2] & OPTIMUM_LEN_MASK, 1);
+    }
+
+    #[cfg(feature = "simd")]
+    #[test]
+    fn vector_reduction_matches_scalar_at_all_match_lengths() {
+        let block_length = 640;
+        let mut costs = DeflateCosts::default();
+        for (i, cost) in costs.literal.iter_mut().enumerate() {
+            *cost = 160 + (i % 67) as u32;
+        }
+        for (i, cost) in costs.length.iter_mut().enumerate() {
+            *cost = 32 + (i * 37 % 179) as u32;
+        }
+        for (i, cost) in costs.offset_slot.iter_mut().enumerate() {
+            *cost = 16 + (i * 3) as u32;
+        }
+
+        let mut cache = alloc::vec::Vec::with_capacity(block_length * 3);
+        for pos in 0..block_length {
+            let first = (MIN_MATCH + pos % (DP_AHEAD - MIN_MATCH)) as u16;
+            let second = (first + 1 + (pos % 17) as u16).min(DEFLATE_MAX_MATCH_LEN as u16);
+            cache.push(LzMatch {
+                length: first,
+                offset: 1,
+            });
+            if second > first {
+                cache.push(LzMatch {
+                    length: second,
+                    offset: 7,
+                });
+            }
+            cache.push(LzMatch {
+                length: 1 + u16::from(second > first),
+                offset: (pos % 256) as u16,
+            });
+        }
+
+        let mut slots = crate::matchfinder::boxed_array::<_, OFFSET_SLOT_FULL_SIZE>(0);
+        init_offset_slot_full(&mut slots[..]);
+        let mut suffix_costs = alloc::vec![0; block_length + DP_AHEAD + COST_VECTOR_PADDING];
+        let expected_cost = path(
+            &mut suffix_costs,
+            block_length,
+            &costs,
+            &slots,
+            &cache,
+            scalar_min,
+        );
+        let expected = suffix_costs[DP_AHEAD..DP_AHEAD + block_length].to_vec();
+        let actual_cost =
+            packed_min_cost_path(&mut suffix_costs, block_length, &costs, &slots, &cache);
+        assert_eq!(actual_cost, expected_cost);
+        assert_eq!(
+            &suffix_costs[DP_AHEAD..DP_AHEAD + block_length],
+            &expected[..]
+        );
+    }
+
+    #[test]
+    fn path_items_reuse_expired_suffix_costs() {
+        let len = DP_AHEAD - 1;
+        let mut work = alloc::vec![0; 2 * len + 4 + DP_AHEAD + COST_VECTOR_PADDING];
+        let slots = crate::matchfinder::boxed_array::<_, OFFSET_SLOT_FULL_SIZE>(0);
+        let mut costs = DeflateCosts::default();
+        costs.literal.fill(32);
+        costs.length.fill(2000);
+        costs.length[len] = 6;
+        costs.offset_slot.fill(16);
+
+        for size in [2 * len + 4, 16, len + 1] {
+            let mut cache = alloc::vec::Vec::with_capacity(size * 2);
+            for _ in 0..size {
+                cache.push(LzMatch {
+                    length: len as u16,
+                    offset: 1,
+                });
+                cache.push(LzMatch {
+                    length: 1,
+                    offset: u16::from(b'a'),
+                });
+            }
+
+            let cost = packed_min_cost_path(&mut work, size, &costs, &slots, &cache);
+            let matches = size / len;
+            let literals = size % len;
+            assert_eq!(cost, (matches * 22 + literals * 32) as u32);
+
+            let items = &work[DP_AHEAD..DP_AHEAD + size];
+            let literal = (u32::from(b'a') << OPTIMUM_OFFSET_SHIFT) | 1;
+            assert!(items[..literals].iter().all(|&item| item == literal));
+            for start in (literals..size).step_by(len) {
+                assert_eq!(items[start], (1 << OPTIMUM_OFFSET_SHIFT) | len as u32);
+            }
+        }
+    }
 }

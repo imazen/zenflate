@@ -80,7 +80,7 @@ jobs:
       - name: Test (no simd, compress on scalar checksums)
         run: cargo test --lib --no-default-features --features compress,std,threads
 
-      - name: Test (with unchecked bounds elimination)
+      - name: Test with the deprecated unchecked feature
         run: cargo test --features unchecked
 
       - name: Check feature combos (no_std / decode-only / no-simd)
@@ -267,7 +267,7 @@ jobs:
       - name: Bench compile (default)
         run: cargo bench --no-run
 
-      - name: Bench compile (unchecked)
+      - name: Compile benchmarks with the deprecated unchecked feature
         run: cargo bench --no-run --features unchecked
 
   # ==========================================================================

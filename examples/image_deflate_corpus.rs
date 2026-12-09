@@ -24,7 +24,7 @@
 //! Sample count per class via IMG_PER_CLASS (default 3). Each image is center-cropped
 //! to at most ~1.5 MP to bound wall time; the cropped size is reported.
 //!
-//! Run: `cargo run --release --features unchecked --example image_deflate_corpus`
+//! Run: `cargo run --release --example image_deflate_corpus`
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

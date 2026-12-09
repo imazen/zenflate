@@ -2,13 +2,13 @@
 
 # zenflate
 
-Pure Rust DEFLATE / zlib / gzip. Compression spans effort levels 0–200 (with a separate C libdeflate compatibility mode), with whole-buffer and streaming decompression plus SIMD Adler-32 / CRC-32. `#![forbid(unsafe_code)]` by default and `no_std`-friendly: compression and streaming decompression require `alloc`, while whole-buffer decompression works without `alloc`. With `std`, the fixed-Huffman table cache allocates once per process.
+Pure Rust DEFLATE / zlib / gzip. Compression spans effort levels 0–200 (with a separate C libdeflate compatibility mode), with whole-buffer and streaming decompression plus SIMD Adler-32 / CRC-32. The crate supports `no_std` and forbids unsafe code in every build. Compression and streaming decompression require `alloc`, and whole-buffer decompression works without it. With `std`, the fixed-Huffman table cache allocates once per process.
 
 ## Quick start
 
 ```toml
 [dependencies]
-zenflate = "0.5.0"
+zenflate = "0.5.1"
 ```
 
 ```rust
@@ -166,21 +166,18 @@ decompressor.gzip_decompress(compressed, &mut out, Unstoppable)?;
 | `std` | yes | `std::io::{Read, BufRead}` integration (`BufReadSource`) |
 | `alloc` | yes (via `std`) | Streaming decompression |
 | `compress` | yes | `Compressor` / `CompressionLevel` (implies `alloc`) |
-| `simd` | yes | Runtime-dispatched SIMD checksums and matchfinder multiversioning (via archmage); without it, scalar paths |
+| `simd` | yes | Runtime-dispatched SIMD for checksums, matchfinders, and near-optimal parsing |
 | `avx512` | yes | AVX-512 SIMD tiers (implies `simd`) |
 | `threads` | yes | Parallel gzip (`gzip_compress_parallel`, implies `compress`); disable for thread-less `wasm32` |
 | `scan` | no | Count-only DEFLATE and zlib stream inspection without materializing decoded bytes |
-| `unchecked` | no | Deprecated since 0.5.0. Uses unsafe unchecked accesses in some hot paths. |
-
-Remove `unchecked` from your dependency's feature list to use the safe
-implementation.
+| `unchecked` | no | Deprecated compatibility feature. All builds use the safe implementation. |
 
 Decompression works in `no_std` without `alloc`; all state is stack-allocated.
 
 For a minimal, fast-to-compile decoder, disable default features:
 
 ```toml
-zenflate = { version = "0.5.0", default-features = false, features = ["std"] }
+zenflate = { version = "0.5.1", default-features = false, features = ["std"] }
 ```
 
 That decode-only configuration has a single direct
@@ -266,6 +263,8 @@ The upstream copyright and permission notice is included in [LICENSE-LIBDEFLATE]
 - [archmage] handles runtime SIMD dispatch behind the `simd` feature. Its
   dependency tree includes Rust procedural-macro tooling at build time and
   `safe_unaligned_simd` wrappers around unaligned SIMD intrinsics.
+- [magetypes](https://crates.io/crates/magetypes) provides the SIMD vectors used
+  in near-optimal parsing when `simd` is enabled.
 
 ## Image tech I maintain
 

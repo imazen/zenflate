@@ -12,7 +12,6 @@
 //! 9, so zenflate L10/L12 are compared against zlib-rs's max effort (9).
 //!
 //! Run: `cargo run --release --example zlib_rs_ratio`
-//!      (add `--features unchecked` to exercise zenflate's bounds-check-free hot path)
 
 use std::time::Instant;
 

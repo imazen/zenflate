@@ -1,8 +1,7 @@
 /// Compression ratio + speed benchmark across all effort levels 0-30.
 ///
 /// Usage:
-///   cargo run --release --example ratio_bench              # safe mode
-///   cargo run --release --features unchecked --example ratio_bench  # unchecked mode
+///   cargo run --release --example ratio_bench
 ///   cargo run --release --example ratio_bench -- /path/to/file      # custom input
 use std::time::Instant;
 

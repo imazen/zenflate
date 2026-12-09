@@ -76,10 +76,10 @@ scanlines with long byte runs and literal-heavy residuals.
 | `png(23..=30)` | `new(23..=30)`'s near-optimal settings |
 | `png(31..)` | Same as `new(31..)` (full optimal parsing) |
 
-From `png(3)` through `png(30)` a runs-only guard compares the selected blocks
-against a runs-only parse and writes the cheaper Huffman encoding. After a
-clear loss, the guard skips the next three blocks. This improves flat-colour
-art but does not guarantee output no larger than `png(2)`.
+From `png(3)` through `png(30)` a runs-only guard compares selected blocks
+against a runs-only parse and writes the cheaper Huffman encoding. The guard
+can skip comparisons after losses. This helps on flat-colour art, and
+`png(2)` can still produce a smaller stream.
 From `png(10)` through `png(26)` target block boundaries come from the input
 alone; near-optimal parsing can still end a block early if its match cache
 fills. `png(27..=30)` can also split inside those input-derived segments;
