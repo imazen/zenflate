@@ -41,11 +41,11 @@ exclude = [
 scan = []
 default = ["std", "simd", "avx512", "threads", "compress"]
 std = ["alloc", "archmage?/std"]
-alloc = []
-## Compression support (Compressor, CompressionLevel, CompressorSnapshot).
+alloc = ["enough/alloc"]
+## Compression support (Compressor, CompressionLevel, CompressorSnapshot, TimeBudget).
 ## Decompression and checksums are always available; disable this feature
 ## for a decode-only build.
-compress = ["alloc"]
+compress = ["alloc", "dep:how-far"]
 ## Runtime-dispatched SIMD for checksums, matchfinders, and near-optimal parsing.
 ## Disable for scalar-only paths and a smaller dependency tree.
 simd = ["dep:archmage", "dep:magetypes"]
@@ -60,6 +60,7 @@ threads = ["std", "compress"]
 [dependencies]
 archmage = { version = "0.9.33", default-features = false, features = ["macros"], optional = true }
 enough = { version = "0.4.5", default-features = false }
+how-far = { version = "0.1.0", default-features = false, optional = true }
 magetypes = { version = "0.9.33", default-features = false, optional = true }
 
 

@@ -691,7 +691,7 @@ impl Compressor {
         os: &mut OutputBitstream<'_>,
         input: &[u8],
         params: PngParams,
-        stop: Option<&dyn enough::Stop>,
+        ctl: super::budget::Control<'_>,
     ) -> Result<(), CompressionError> {
         let mut mf = if params.hash {
             Some(self.png_mf.take().expect("png_mf is present between calls"))
@@ -700,11 +700,16 @@ impl Compressor {
         };
         // Resolve the optional token before parsing. The Unstoppable instance
         // compiles without the polling branch or its progress counter.
-        let result = match stop {
-            Some(stop) => self.compress_png_inner(mf.as_deref_mut(), os, input, params, &stop),
-            None => {
-                self.compress_png_inner(mf.as_deref_mut(), os, input, params, &enough::Unstoppable)
-            }
+        let result = match ctl.stop {
+            Some(stop) => self.compress_png_inner(mf.as_deref_mut(), os, input, params, &stop, ctl),
+            None => self.compress_png_inner(
+                mf.as_deref_mut(),
+                os,
+                input,
+                params,
+                &enough::Unstoppable,
+                ctl,
+            ),
         };
         // Restore on every path: an early return (stop) must leave the
         // compressor reusable.
@@ -721,6 +726,7 @@ impl Compressor {
         input: &[u8],
         params: PngParams,
         stop: &impl enough::Stop,
+        ctl: super::budget::Control<'_>,
     ) -> Result<(), CompressionError> {
         let data = &input[self.chunk_start..];
         // Run-heavy scanlines benefit from sharing a Huffman table over more
@@ -772,7 +778,15 @@ impl Compressor {
         let extend_runs_pause = self.level.effort == 9;
 
         while ip < in_end && !os.overflow {
-            stop.check()?;
+            match stop.check() {
+                Ok(()) => {}
+                Err(r) if ctl.soft_timeout && r.is_timed_out() => {
+                    Self::write_uncompressed(os, &input[ip..in_end], !self.force_nonfinal);
+                    ctl.advance(in_end - ip);
+                    return Ok(());
+                }
+                Err(r) => return Err(CompressionError::Stopped(r)),
+            }
             let begin = ip;
             let end = if in_end - begin < block_len + MIN_BLOCK_LENGTH {
                 in_end
@@ -780,7 +794,7 @@ impl Compressor {
                 begin + block_len
             };
 
-            let n = parse_block::<true>(
+            let n = match parse_block::<true>(
                 input,
                 begin,
                 end,
@@ -789,7 +803,15 @@ impl Compressor {
                 &mut self.sequences,
                 &mut self.freqs,
                 stop,
-            )?;
+            ) {
+                Ok(n) => n,
+                Err(CompressionError::Stopped(r)) if ctl.soft_timeout && r.is_timed_out() => {
+                    Self::write_uncompressed(os, &input[begin..in_end], !self.force_nonfinal);
+                    ctl.advance(in_end - begin);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
 
             // Guard: on flat-colour art, far LZ77 matches split runs and
             // spread the offset codes (which also makes every run's
@@ -802,9 +824,8 @@ impl Compressor {
                 if mf.runs.skip > 0 {
                     mf.runs.skip -= 1;
                 } else {
-                    compared = true;
                     let runs = &mut mf.runs.parse;
-                    runs.n = parse_block::<false>(
+                    match parse_block::<false>(
                         input,
                         begin,
                         end,
@@ -813,17 +834,30 @@ impl Compressor {
                         &mut runs.seqs,
                         &mut runs.freqs,
                         stop,
-                    )?;
-                    count_runs_literals(
-                        &input[begin..end],
-                        &self.sequences[..=n],
-                        &self.freqs,
-                        &runs.seqs[..=runs.n],
-                        &mut runs.freqs,
-                    );
-                    let main_bits = block_bits(&self.freqs, &mut self.codes, &self.static_codes);
-                    let runs_bits = block_bits(&runs.freqs, &mut runs.codes, &self.static_codes);
-                    use_runs = mf.runs.judge(runs_bits, main_bits, extend_runs_pause);
+                    ) {
+                        Ok(rn) => {
+                            compared = true;
+                            runs.n = rn;
+                            count_runs_literals(
+                                &input[begin..end],
+                                &self.sequences[..=n],
+                                &self.freqs,
+                                &runs.seqs[..=runs.n],
+                                &mut runs.freqs,
+                            );
+                            let main_bits =
+                                block_bits(&self.freqs, &mut self.codes, &self.static_codes);
+                            let runs_bits =
+                                block_bits(&runs.freqs, &mut runs.codes, &self.static_codes);
+                            use_runs = mf.runs.judge(runs_bits, main_bits, extend_runs_pause);
+                        }
+                        Err(CompressionError::Stopped(r))
+                            if ctl.soft_timeout && r.is_timed_out() =>
+                        {
+                            // Keep the already-completed main parse for this block.
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
             }
 
@@ -866,6 +900,7 @@ impl Compressor {
                 ),
             }
 
+            ctl.advance(block.len());
             ip = end;
         }
         Ok(())

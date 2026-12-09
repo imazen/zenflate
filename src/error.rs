@@ -63,6 +63,16 @@ impl From<enough::StopReason> for CompressionError {
     }
 }
 
+impl enough::AsStopReason for CompressionError {
+    #[inline]
+    fn as_stop_reason(&self) -> Option<enough::StopReason> {
+        match self {
+            Self::Stopped(reason) => Some(*reason),
+            _ => None,
+        }
+    }
+}
+
 impl core::fmt::Display for DecompressionError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -84,6 +94,16 @@ impl core::fmt::Display for DecompressionError {
 impl From<enough::StopReason> for DecompressionError {
     fn from(reason: enough::StopReason) -> Self {
         Self::Stopped(reason)
+    }
+}
+
+impl enough::AsStopReason for DecompressionError {
+    #[inline]
+    fn as_stop_reason(&self) -> Option<enough::StopReason> {
+        match self {
+            Self::Stopped(reason) => Some(*reason),
+            _ => None,
+        }
     }
 }
 
@@ -115,6 +135,17 @@ impl<E: core::fmt::Display> core::fmt::Display for StreamError<E> {
 impl<E> From<DecompressionError> for StreamError<E> {
     fn from(e: DecompressionError) -> Self {
         Self::Decompress(e)
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<E> enough::AsStopReason for StreamError<E> {
+    #[inline]
+    fn as_stop_reason(&self) -> Option<enough::StopReason> {
+        match self {
+            Self::Decompress(e) => e.as_stop_reason(),
+            Self::Source(_) => None,
+        }
     }
 }
 

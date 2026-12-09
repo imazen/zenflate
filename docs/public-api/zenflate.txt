@@ -6,34 +6,38 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenflate.txt 235 lines (supported surface) | zenflate.features.txt 19 added (features: alloc,avx512,compress,scan,simd,std,threads,unchecked) | zenflate.internal.txt 14 lines (14 hidden + 0 excluded-feature)
+# files: zenflate.txt 266 lines (supported surface) | zenflate.features.txt 19 added (features: alloc,avx512,compress,scan,simd,std,threads,unchecked) | zenflate.internal.txt 14 lines (14 hidden + 0 excluded-feature)
 
 ## summary
 #
 #   pub modules                                 7
-#   pub types (struct/enum/trait/alias)        32
-#   pub consts/statics                          2
+#   pub types (struct/enum/trait/alias)        34
+#   pub consts/statics                          4
 #   free functions                             12
-#   inherent methods                          144
+#   inherent methods                          168
 #   struct fields                               4
 #   enum variants                              28
-#   re-exports                                  3
-#   trait roster entries (type × trait)        64
-#   auto-trait-complete types                  11
+#   re-exports                                  7
+#   trait roster entries (type × trait)        69
+#   auto-trait-complete types                  12
 #   auto-trait exceptions                       4
 #
 # per-module pub lines:
-#   (root)                           81
+#   (root)                           92
 #   checksum                          6
-#   compress                         55
+#   compress                         72
 #   decompress                       60
 #   error                            14
-#   png                              16
+#   png                              20
 
-## items (213 lines)
+## items (243 lines)
 
 pub mod zenflate
+pub use AsStopReason
+pub use NoPulse
+pub use Pulse
 pub use Stop
+pub use StopOnly
 pub use StopReason
 pub use Unstoppable
 pub mod checksum
@@ -68,17 +72,28 @@ pub fn compress::CompressionLevel::png(u32) -> Self
 pub fn compress::Compressor::deflate_compress(&mut self, &[u8], &mut [u8], impl enough::Stop) -> core::result::Result<usize, error::CompressionError>
 pub fn compress::Compressor::deflate_compress_bound(usize) -> usize
 pub fn compress::Compressor::deflate_compress_incremental(&mut self, &[u8], &mut [u8], bool, impl enough::Stop) -> core::result::Result<usize, error::CompressionError>
+pub fn compress::Compressor::deflate_compress_with_pulse(&mut self, &[u8], &mut [u8], &dyn how_far::pulse::Pulse) -> core::result::Result<usize, error::CompressionError>
 pub fn compress::Compressor::deflate_estimate_cost_incremental(&mut self, &[u8], impl enough::Stop) -> core::result::Result<u64, error::CompressionError>
 pub fn compress::Compressor::gzip_compress(&mut self, &[u8], &mut [u8], impl enough::Stop) -> core::result::Result<usize, error::CompressionError>
 pub fn compress::Compressor::gzip_compress_bound(usize) -> usize
 pub fn compress::Compressor::gzip_compress_parallel(&mut self, &[u8], &mut [u8], usize, impl enough::Stop) -> core::result::Result<usize, error::CompressionError>
+pub fn compress::Compressor::gzip_compress_parallel_with_pulse(&mut self, &[u8], &mut [u8], usize, &dyn how_far::pulse::Pulse) -> core::result::Result<usize, error::CompressionError>
+pub fn compress::Compressor::gzip_compress_with_pulse(&mut self, &[u8], &mut [u8], &dyn how_far::pulse::Pulse) -> core::result::Result<usize, error::CompressionError>
 pub fn compress::Compressor::incremental_pos(&self) -> usize
 pub fn compress::Compressor::incremental_reset(&mut self)
 pub fn compress::Compressor::new(compress::CompressionLevel) -> Self
 pub fn compress::Compressor::restore(&mut self, compress::CompressorSnapshot)
+pub fn compress::Compressor::set_time_budget(&mut self, core::option::Option<TimeBudget>)
 pub fn compress::Compressor::snapshot(&self) -> compress::CompressorSnapshot
+pub fn compress::Compressor::time_budget(&self) -> core::option::Option<&TimeBudget>
+pub fn compress::Compressor::time_budget_expired(&self) -> bool
+pub fn compress::Compressor::with_time_budget(self, TimeBudget) -> Self
 pub fn compress::Compressor::zlib_compress(&mut self, &[u8], &mut [u8], impl enough::Stop) -> core::result::Result<usize, error::CompressionError>
 pub fn compress::Compressor::zlib_compress_bound(usize) -> usize
+pub fn compress::Compressor::zlib_compress_with_pulse(&mut self, &[u8], &mut [u8], &dyn how_far::pulse::Pulse) -> core::result::Result<usize, error::CompressionError>
+pub const fn TimeBudget::duration(&self) -> core::time::Duration [also: (root)]
+pub fn TimeBudget::new(core::time::Duration) -> Self
+pub fn TimeBudget::with_clock(core::time::Duration, impl core::ops::function::Fn() -> core::time::Duration + core::marker::Send + core::marker::Sync + 'static) -> Self
 pub mod decompress
 pub mod decompress::streaming
 pub fn decompress::streaming::StreamDecompressor<S>::advance(&mut self, usize)
@@ -129,6 +144,10 @@ pub fn png::StripCompressor::bound(usize) -> usize
 pub fn png::StripCompressor::compress(&mut self, &[u8], bool, &mut [u8], impl enough::Stop) -> core::result::Result<usize, error::CompressionError>
 pub fn png::StripCompressor::compress_with_history(&mut self, &[u8], usize, bool, &mut [u8], impl enough::Stop) -> core::result::Result<usize, error::CompressionError>
 pub fn png::StripCompressor::new(compress::CompressionLevel) -> Self
+pub fn png::StripCompressor::set_time_budget(&mut self, core::option::Option<TimeBudget>)
+pub fn png::StripCompressor::time_budget(&self) -> core::option::Option<&TimeBudget>
+pub fn png::StripCompressor::time_budget_expired(&self) -> bool
+pub fn png::StripCompressor::with_time_budget(self, TimeBudget) -> Self
 pub fn png::StripCompressor::zlib_header(&self) -> [u8; 2]
 pub struct png::StripDecoder<S>
 pub fn png::StripDecoder<S>::adler32(&mut self) -> u32
@@ -184,17 +203,25 @@ pub struct Compressor [also: compress]
 pub fn compress::Compressor::deflate_compress(&mut self, &[u8], &mut [u8], impl enough::Stop) -> core::result::Result<usize, error::CompressionError>
 pub fn compress::Compressor::deflate_compress_bound(usize) -> usize
 pub fn compress::Compressor::deflate_compress_incremental(&mut self, &[u8], &mut [u8], bool, impl enough::Stop) -> core::result::Result<usize, error::CompressionError>
+pub fn compress::Compressor::deflate_compress_with_pulse(&mut self, &[u8], &mut [u8], &dyn how_far::pulse::Pulse) -> core::result::Result<usize, error::CompressionError>
 pub fn compress::Compressor::deflate_estimate_cost_incremental(&mut self, &[u8], impl enough::Stop) -> core::result::Result<u64, error::CompressionError>
 pub fn compress::Compressor::gzip_compress(&mut self, &[u8], &mut [u8], impl enough::Stop) -> core::result::Result<usize, error::CompressionError>
 pub fn compress::Compressor::gzip_compress_bound(usize) -> usize
 pub fn compress::Compressor::gzip_compress_parallel(&mut self, &[u8], &mut [u8], usize, impl enough::Stop) -> core::result::Result<usize, error::CompressionError>
+pub fn compress::Compressor::gzip_compress_parallel_with_pulse(&mut self, &[u8], &mut [u8], usize, &dyn how_far::pulse::Pulse) -> core::result::Result<usize, error::CompressionError>
+pub fn compress::Compressor::gzip_compress_with_pulse(&mut self, &[u8], &mut [u8], &dyn how_far::pulse::Pulse) -> core::result::Result<usize, error::CompressionError>
 pub fn compress::Compressor::incremental_pos(&self) -> usize
 pub fn compress::Compressor::incremental_reset(&mut self)
 pub fn compress::Compressor::new(compress::CompressionLevel) -> Self
 pub fn compress::Compressor::restore(&mut self, compress::CompressorSnapshot)
+pub fn compress::Compressor::set_time_budget(&mut self, core::option::Option<TimeBudget>)
 pub fn compress::Compressor::snapshot(&self) -> compress::CompressorSnapshot
+pub fn compress::Compressor::time_budget(&self) -> core::option::Option<&TimeBudget>
+pub fn compress::Compressor::time_budget_expired(&self) -> bool
+pub fn compress::Compressor::with_time_budget(self, TimeBudget) -> Self
 pub fn compress::Compressor::zlib_compress(&mut self, &[u8], &mut [u8], impl enough::Stop) -> core::result::Result<usize, error::CompressionError>
 pub fn compress::Compressor::zlib_compress_bound(usize) -> usize
+pub fn compress::Compressor::zlib_compress_with_pulse(&mut self, &[u8], &mut [u8], &dyn how_far::pulse::Pulse) -> core::result::Result<usize, error::CompressionError>
 pub struct CompressorSnapshot [also: compress]
 pub struct Crc32Hasher [also: checksum]
 pub fn Crc32Hasher::amount(&self) -> u64
@@ -232,6 +259,9 @@ pub fn decompress::streaming::StreamDecompressor<S>::source_ref(&self) -> &S
 pub fn decompress::streaming::StreamDecompressor<S>::with_checksum(self, decompress::ChecksumPolicy) -> Self
 pub fn decompress::streaming::StreamDecompressor<S>::with_max_output_size(self, core::option::Option<usize>) -> Self
 pub fn decompress::streaming::StreamDecompressor<S>::with_skip_checksum(self, bool) -> Self
+pub struct TimeBudget [also: compress]
+pub fn TimeBudget::new(core::time::Duration) -> Self
+pub fn TimeBudget::with_clock(core::time::Duration, impl core::ops::function::Fn() -> core::time::Duration + core::marker::Send + core::marker::Sync + 'static) -> Self
 pub const DEFAULT_CAPACITY: usize [also: decompress::streaming]
 pub trait InputSource [also: decompress::streaming]
 pub type InputSource::Error
@@ -246,11 +276,12 @@ pub fn gzip_decompress(&[u8], usize) -> core::result::Result<alloc::vec::Vec<u8>
 pub fn zlib_compress(&[u8], compress::CompressionLevel) -> core::result::Result<alloc::vec::Vec<u8>, error::CompressionError>
 pub fn zlib_decompress(&[u8], usize) -> core::result::Result<alloc::vec::Vec<u8>, error::DecompressionError>
 
-## trait impls (17 types)
+## trait impls (18 types)
 
 &[u8]: decompress::streaming::InputSource
 Adler32Hasher: Clone, Debug, Default, Hasher
 Crc32Hasher: Clone, Debug, Default, Hasher
+TimeBudget: Clone, Debug
 compress::CompressionLevel: Clone, Copy, Debug, Default, Eq, Hash, PartialEq
 compress::Compressor: Clone, Debug, Default
 compress::CompressorSnapshot: Clone, Debug
@@ -260,15 +291,15 @@ decompress::Decompressor: Debug, Default
 decompress::streaming::BufReadSource<R>: Debug, decompress::streaming::InputSource
 decompress::streaming::StreamDecompressor<S>: Debug
 decompress::streaming::StreamDecompressor<decompress::streaming::BufReadSource<R>>: BufRead, Read
-error::CompressionError: Clone, Copy, Debug, Display, Eq, Error, From<enough::reason::StopReason>, PartialEq
-error::DecompressionError: Clone, Copy, Debug, Display, Eq, Error, From<enough::reason::StopReason>, PartialEq
-error::StreamError<E>: Debug, Display, Error, From<error::DecompressionError>
+error::CompressionError: Clone, Copy, Debug, Display, Eq, Error, From<enough::reason::StopReason>, PartialEq, enough::reason::AsStopReason
+error::DecompressionError: Clone, Copy, Debug, Display, Eq, Error, From<enough::reason::StopReason>, PartialEq, enough::reason::AsStopReason
+error::StreamError<E>: Debug, Display, Error, From<error::DecompressionError>, enough::reason::AsStopReason
 png::StripCompressor: Clone, Debug
 png::StripDecoder<S>: Debug
 
 ## auto traits
 
-11 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+12 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 decompress::streaming::BufReadSource<R>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
 decompress::streaming::StreamDecompressor<S>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
 error::StreamError<E>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe

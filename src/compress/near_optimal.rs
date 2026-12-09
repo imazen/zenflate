@@ -937,7 +937,8 @@ pub(crate) fn optimize_and_flush_block(
     effort: u32,
     libdeflate_compat: bool,
     mut guard: Option<NearOptGuard<'_>>,
-) -> bool {
+    ctl: super::budget::Control<'_>,
+) -> Result<bool, crate::CompressionError> {
     // In libdeflate compat mode, suppress all ECT-derived optimizations
     // to maintain byte-identical output with C libdeflate.
     let use_best_precode = !libdeflate_compat && effort >= 23;
@@ -948,6 +949,26 @@ pub(crate) fn optimize_and_flush_block(
     // Consider all-literals encoding
     choose_all_literals(block_begin, block_length, freqs, codes);
     let only_lits_cost = compute_true_cost_inner(freqs, codes, use_best_precode);
+
+    if ctl.poll()? == super::budget::PollAction::SoftTimeout {
+        set_costs_from_codes(&mut ns.costs, codes);
+        let seq = Sequence {
+            litrunlen_and_length: block_length,
+            offset: 0,
+            offset_slot: 0,
+        };
+        flush_block(
+            os,
+            block_begin,
+            block_length as usize,
+            BlockOutput::Sequences(&[seq]),
+            freqs,
+            codes,
+            static_codes,
+            is_final_block,
+        );
+        return Ok(true);
+    }
 
     // Use the literal counts before the static trial overwrites them.
     set_initial_costs(
@@ -1003,6 +1024,7 @@ pub(crate) fn optimize_and_flush_block(
 
     // Keep the cost for the current path, frequencies and codes together.
     let mut true_cost;
+    let mut timed_out = false;
     // Iterative optimization loop
     loop {
         pass_number += 1;
@@ -1065,11 +1087,16 @@ pub(crate) fn optimize_and_flush_block(
                 if num_passes_remaining == 0 {
                     break;
                 }
+                if ctl.poll()? == super::budget::PollAction::SoftTimeout {
+                    timed_out = true;
+                    break;
+                }
                 continue;
             }
 
             // If diversification didn't help, restore checkpoint
-            if let Some(ref cp) = checkpoint_costs
+            if !timed_out
+                && let Some(ref cp) = checkpoint_costs
                 && diversification_attempts >= 3
             {
                 ns.costs = cp.clone();
@@ -1142,6 +1169,11 @@ pub(crate) fn optimize_and_flush_block(
             saved_path_available = false;
             break;
         }
+        if ctl.poll()? == super::budget::PollAction::SoftTimeout {
+            timed_out = true;
+            saved_path_available = false;
+            break;
+        }
 
         if !use_milestone_rle {
             // Keep this winning parse while evaluating the next cost model.
@@ -1151,7 +1183,11 @@ pub(crate) fn optimize_and_flush_block(
     }
 
     // Final milestone RLE pass
-    if use_milestone_rle && pass_number > 4 {
+    if !timed_out
+        && use_milestone_rle
+        && pass_number > 4
+        && ctl.poll()? == super::budget::PollAction::Continue
+    {
         let mut rle_freqs = freqs.clone();
         optimize_huffman_for_rle(&mut rle_freqs.litlen);
         optimize_huffman_for_rle(&mut rle_freqs.offset);
@@ -1188,10 +1224,11 @@ pub(crate) fn optimize_and_flush_block(
             // Literal-only is best
             choose_all_literals(block_begin, block_length, freqs, codes);
             set_costs_from_codes(&mut ns.costs, codes);
-            if let Some(g) = guard.as_mut()
+            if !timed_out
+                && let Some(g) = guard.as_mut()
                 && g.flush_if_runs_win(os, block_length, freqs, codes, static_codes, is_final_block)
             {
-                return false;
+                return Ok(false);
             }
 
             let seq = Sequence {
@@ -1214,7 +1251,7 @@ pub(crate) fn optimize_and_flush_block(
                 static_codes,
                 is_final_block,
             );
-            return true;
+            return Ok(true);
         } else {
             // Static block is best — recompute with static costs
             set_costs_from_codes(&mut ns.costs, static_codes);
@@ -1229,7 +1266,9 @@ pub(crate) fn optimize_and_flush_block(
                 codes,
             );
         }
-    } else if true_cost >= best_true_cost + ns.min_bits_to_use_nonfinal_path {
+    } else if true_cost >= best_true_cost + ns.min_bits_to_use_nonfinal_path
+        || (timed_out && true_cost > best_true_cost)
+    {
         // Recover the non-final pass's path
         ns.costs = ns.costs_saved.clone();
         if saved_path_available {
@@ -1262,17 +1301,18 @@ pub(crate) fn optimize_and_flush_block(
     // of multiple frequency smoothing strategies. This can produce shorter
     // total output because smoothed frequencies yield shorter tree headers
     // even if data encoding is slightly longer.
-    let use_best_codes = !libdeflate_compat && effort >= 26;
+    let use_best_codes = !libdeflate_compat && effort >= 26 && !timed_out;
     if use_best_codes {
         make_huffman_codes_best(freqs, codes);
     }
-    if let Some(g) = guard.as_mut()
+    if !timed_out
+        && let Some(g) = guard.as_mut()
         && g.flush_if_runs_win(os, block_length, freqs, codes, static_codes, is_final_block)
     {
-        return used_only_literals;
+        return Ok(used_only_literals);
     }
 
-    let flush_fn = if use_best_precode {
+    let flush_fn = if use_best_precode && !timed_out {
         flush_block_best
     } else {
         flush_block
@@ -1292,7 +1332,7 @@ pub(crate) fn optimize_and_flush_block(
         is_final_block,
     );
 
-    used_only_literals
+    Ok(used_only_literals)
 }
 
 // ---- Statistics helpers ----

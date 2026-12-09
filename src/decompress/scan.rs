@@ -58,6 +58,13 @@ impl core::error::Error for ScanError {
     }
 }
 
+impl enough::AsStopReason for ScanError {
+    #[inline]
+    fn as_stop_reason(&self) -> Option<enough::StopReason> {
+        self.error.as_stop_reason()
+    }
+}
+
 /// Walk a raw DEFLATE stream without writing output: matches are counted, not copied,
 /// so there is no output buffer and no window, and the work is linear in the input.
 ///

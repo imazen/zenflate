@@ -207,7 +207,7 @@ pub mod png;
 
 pub use checksum::{Adler32Hasher, Crc32Hasher, adler32, adler32_combine, crc32, crc32_combine};
 #[cfg(feature = "compress")]
-pub use compress::{CompressionLevel, Compressor, CompressorSnapshot};
+pub use compress::{CompressionLevel, Compressor, CompressorSnapshot, TimeBudget};
 #[cfg(all(feature = "alloc", feature = "std"))]
 pub use decompress::streaming::BufReadSource;
 #[cfg(feature = "alloc")]
@@ -215,10 +215,12 @@ pub use decompress::streaming::{DEFAULT_CAPACITY, InputSource, StreamDecompresso
 pub use decompress::{ChecksumPolicy, DecompressOutcome, Decompressor};
 #[cfg(feature = "scan")]
 pub use decompress::{ScanError, ScanOutcome, deflate_scan, zlib_scan};
-pub use enough::{Stop, StopReason, Unstoppable};
+pub use enough::{AsStopReason, Stop, StopReason, Unstoppable};
 #[cfg(feature = "alloc")]
 pub use error::StreamError;
 pub use error::{CompressionError, DecompressionError};
+#[cfg(feature = "compress")]
+pub use how_far::{NoPulse, Pulse, StopOnly};
 
 // ---------------------------------------------------------------------------
 // One-shot convenience functions

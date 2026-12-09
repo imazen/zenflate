@@ -9,6 +9,7 @@
 pub(crate) mod bitstream;
 pub(crate) mod block;
 pub(crate) mod block_split;
+mod budget;
 pub(crate) mod full_optimal;
 mod greedy;
 pub(crate) mod huffman;
@@ -17,6 +18,8 @@ pub(crate) mod near_optimal;
 pub(crate) mod png_mode;
 pub(crate) mod png_ultra;
 pub(crate) mod sequences;
+
+pub use self::budget::TimeBudget;
 
 #[cfg(not(feature = "std"))]
 use alloc::{boxed::Box, vec::Vec};
@@ -41,6 +44,7 @@ use self::block::{
     get_offset_slot,
 };
 use self::block_split::{BlockSplitStats, MIN_BLOCK_LENGTH};
+use self::budget::{ActiveDeadline, ByteProgress, Control, PollAction};
 use self::greedy::{GreedyCursor, parse_greedy_batch, tally_greedy_offsets};
 use self::near_optimal::{
     MATCH_CACHE_LENGTH, NearOptimalState, clear_old_stats, init_stats, merge_stats,
@@ -748,6 +752,10 @@ pub struct Compressor {
     /// carried to the next call so consecutive outputs concatenate.
     incremental_bitbuf: u64,
     incremental_bitcount: u32,
+    /// Optional cooperative per-call time budget.
+    time_budget: Option<TimeBudget>,
+    /// Whether the most recent compression call finalized early due to time budget expiry.
+    last_time_budget_expired: bool,
 }
 
 /// Snapshot of compressor state for cheap save/restore during incremental compression.
@@ -841,6 +849,8 @@ impl Clone for Compressor {
             incremental_base_offset: self.incremental_base_offset,
             incremental_bitbuf: self.incremental_bitbuf,
             incremental_bitcount: self.incremental_bitcount,
+            time_budget: self.time_budget.clone(),
+            last_time_budget_expired: self.last_time_budget_expired,
         }
     }
 }
@@ -849,6 +859,7 @@ impl core::fmt::Debug for Compressor {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Compressor")
             .field("level", &self.level)
+            .field("time_budget", &self.time_budget)
             .finish_non_exhaustive()
     }
 }
@@ -964,7 +975,51 @@ impl Compressor {
             incremental_base_offset: 0,
             incremental_bitbuf: 0,
             incremental_bitcount: 0,
+            time_budget: None,
+            last_time_budget_expired: false,
         }
+    }
+
+    /// Configure a cooperative per-call time budget.
+    ///
+    /// When set, each call to [`deflate_compress`](Self::deflate_compress),
+    /// [`zlib_compress`](Self::zlib_compress), [`gzip_compress`](Self::gzip_compress),
+    /// [`gzip_compress_parallel`](Self::gzip_compress_parallel), or their
+    /// `*_with_pulse` counterparts starts a fresh timer. If the budget expires
+    /// before full effort finishes, the compressor emits the best complete
+    /// stream built so far (fitting within the documented compress bound and
+    /// carrying exact wrapper checksums) and sets
+    /// [`time_budget_expired`](Self::time_budget_expired) to `true`.
+    ///
+    /// Hard cancellation via `StopReason::Cancelled` always takes precedence
+    /// and aborts with [`CompressionError::Stopped`]. The compressor stays
+    /// reusable in both cases.
+    ///
+    /// Does not apply to [`deflate_compress_incremental`](Self::deflate_compress_incremental),
+    /// which treats any stop as hard cancellation to preserve snapshot/restore
+    /// determinism.
+    #[must_use]
+    pub fn with_time_budget(mut self, budget: TimeBudget) -> Self {
+        self.time_budget = Some(budget);
+        self
+    }
+
+    /// Set or clear the cooperative per-call time budget.
+    pub fn set_time_budget(&mut self, budget: Option<TimeBudget>) {
+        self.time_budget = budget;
+    }
+
+    /// Return the configured cooperative time budget, if any.
+    #[must_use]
+    pub fn time_budget(&self) -> Option<&TimeBudget> {
+        self.time_budget.as_ref()
+    }
+
+    /// Returns `true` if the most recent compression call finalized early
+    /// because its cooperative time budget expired.
+    #[must_use]
+    pub fn time_budget_expired(&self) -> bool {
+        self.last_time_budget_expired
     }
 
     /// Save the current compressor state for later restoration.
@@ -1014,56 +1069,105 @@ impl Compressor {
         output: &mut [u8],
         stop: impl enough::Stop,
     ) -> Result<usize, CompressionError> {
-        if input.len() <= self.max_passthrough_size {
-            return deflate_compress_none(input, output);
+        let stop = (&stop as &dyn enough::Stop).live();
+        self.deflate_compress_controlled(input, output, stop, None)
+    }
+
+    /// Compress data in raw DEFLATE format, reporting bounded input-byte
+    /// progress and checking cancellation through `pulse`.
+    ///
+    /// Reports exact input bytes processed (`Total::Exact(input.len() as u64)`).
+    /// Passing `&NoPulse` incurs no progress or cancellation overhead.
+    pub fn deflate_compress_with_pulse(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<usize, CompressionError> {
+        let outer_stop: Option<&dyn enough::Stop> =
+            if pulse.may_stop() { Some(pulse) } else { None };
+        let live_pulse = if how_far::Report::may_report(pulse) {
+            Some(pulse)
+        } else {
+            None
+        };
+        self.deflate_compress_controlled(input, output, outer_stop, live_pulse)
+    }
+
+    fn deflate_compress_controlled(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        outer_stop: Option<&dyn enough::Stop>,
+        pulse: Option<&dyn how_far::Pulse>,
+    ) -> Result<usize, CompressionError> {
+        self.last_time_budget_expired = false;
+        let progress = ByteProgress::new(pulse, input.len());
+        let progress_ref = if pulse.is_some() {
+            Some(&progress)
+        } else {
+            None
+        };
+        let time_budget = self.time_budget.clone();
+        let deadline = time_budget
+            .as_ref()
+            .map(|budget| ActiveDeadline::new(budget, outer_stop));
+        let soft_timeout = deadline.is_some();
+        let active_stop: Option<&dyn enough::Stop> = match &deadline {
+            Some(d) => Some(d),
+            None => outer_stop,
+        };
+        let ctl = Control::new(active_stop, soft_timeout, progress_ref);
+
+        if input.len() <= self.max_passthrough_size
+            || self.level.strategy() == InternalStrategy::Store
+        {
+            if soft_timeout {
+                let res = ctl.poll();
+                if let Some(d) = &deadline {
+                    self.last_time_budget_expired = d.is_expired();
+                }
+                res?;
+            }
+            let n = deflate_compress_none(input, output)?;
+            progress.finish_remaining();
+            return Ok(n);
         }
 
-        let stop = (&stop as &dyn enough::Stop).live();
         let mut os = OutputBitstream::new(output);
 
-        match self.level.strategy() {
-            InternalStrategy::Store => {
-                return deflate_compress_none(input, output);
-            }
-            InternalStrategy::StaticTurbo => {
-                self.compress_static_turbo(&mut os, input, stop)?;
-            }
-            InternalStrategy::Turbo => {
-                self.compress_turbo(&mut os, input, stop)?;
-            }
-            InternalStrategy::FastHt => {
-                self.compress_fast_ht(&mut os, input, stop)?;
-            }
-            InternalStrategy::HtGreedy => {
-                self.compress_fastest(&mut os, input, stop)?;
-            }
-            InternalStrategy::Greedy => {
-                self.compress_greedy(&mut os, input, stop)?;
-            }
-            InternalStrategy::Lazy => {
-                self.compress_lazy(&mut os, input, stop)?;
-            }
+        let result = match self.level.strategy() {
+            InternalStrategy::Store => unreachable!(),
+            InternalStrategy::StaticTurbo => self.compress_static_turbo(&mut os, input, ctl),
+            InternalStrategy::Turbo => self.compress_turbo(&mut os, input, ctl),
+            InternalStrategy::FastHt => self.compress_fast_ht(&mut os, input, ctl),
+            InternalStrategy::HtGreedy => self.compress_fastest(&mut os, input, ctl),
+            InternalStrategy::Greedy => self.compress_greedy(&mut os, input, ctl),
+            InternalStrategy::Lazy => self.compress_lazy(&mut os, input, ctl),
             InternalStrategy::Lazy2 => {
                 #[cfg(target_arch = "x86_64")]
-                self.compress_lazy2_x86(&mut os, input, stop)?;
+                {
+                    self.compress_lazy2_x86(&mut os, input, ctl)
+                }
                 #[cfg(not(target_arch = "x86_64"))]
-                self.compress_lazy_generic(&mut os, input, true, stop)?;
+                {
+                    self.compress_lazy_generic(&mut os, input, true, ctl)
+                }
             }
-            InternalStrategy::NearOptimal => {
-                self.compress_near_optimal(&mut os, input, stop)?;
-            }
+            InternalStrategy::NearOptimal => self.compress_near_optimal(&mut os, input, ctl),
             InternalStrategy::FullOptimal => {
                 let fo = self.full_optimal.as_ref().unwrap();
                 let iterations = fo.iterations();
-                full_optimal::compress_full_optimal(&mut os, input, iterations, true, stop)?;
+                full_optimal::compress_full_optimal(&mut os, input, iterations, true, ctl)
             }
-            InternalStrategy::Png(params) => {
-                self.compress_png(&mut os, input, params, stop)?;
-            }
-            InternalStrategy::PngUltra => {
-                self.compress_png_ultra(&mut os, input, stop)?;
-            }
+            InternalStrategy::Png(params) => self.compress_png(&mut os, input, params, ctl),
+            InternalStrategy::PngUltra => self.compress_png_ultra(&mut os, input, ctl),
+        };
+
+        if let Some(d) = &deadline {
+            self.last_time_budget_expired = d.is_expired();
         }
+        result?;
 
         if os.overflow {
             return Err(CompressionError::InsufficientSpace);
@@ -1079,6 +1183,7 @@ impl Compressor {
             }
         }
 
+        progress.finish_remaining();
         Ok(os.pos)
     }
 
@@ -1089,12 +1194,42 @@ impl Compressor {
         output: &mut [u8],
         stop: impl enough::Stop,
     ) -> Result<usize, CompressionError> {
+        let stop = (&stop as &dyn enough::Stop).live();
+        self.zlib_compress_controlled(input, output, stop, None)
+    }
+
+    /// Compress data in zlib format, reporting bounded input-byte progress and
+    /// checking cancellation through `pulse`.
+    pub fn zlib_compress_with_pulse(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<usize, CompressionError> {
+        let outer_stop: Option<&dyn enough::Stop> =
+            if pulse.may_stop() { Some(pulse) } else { None };
+        let live_pulse = if how_far::Report::may_report(pulse) {
+            Some(pulse)
+        } else {
+            None
+        };
+        self.zlib_compress_controlled(input, output, outer_stop, live_pulse)
+    }
+
+    fn zlib_compress_controlled(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        outer_stop: Option<&dyn enough::Stop>,
+        pulse: Option<&dyn how_far::Pulse>,
+    ) -> Result<usize, CompressionError> {
         if output.len() < 6 {
             return Err(CompressionError::InsufficientSpace);
         }
         output[..2].copy_from_slice(&zlib_header(self.level));
 
-        let compressed_size = self.deflate_compress(input, &mut output[2..], stop)?;
+        let compressed_size =
+            self.deflate_compress_controlled(input, &mut output[2..], outer_stop, pulse)?;
         let total = 2 + compressed_size;
 
         // Adler-32 checksum
@@ -1112,6 +1247,35 @@ impl Compressor {
         input: &[u8],
         output: &mut [u8],
         stop: impl enough::Stop,
+    ) -> Result<usize, CompressionError> {
+        let stop = (&stop as &dyn enough::Stop).live();
+        self.gzip_compress_controlled(input, output, stop, None)
+    }
+
+    /// Compress data in gzip format, reporting bounded input-byte progress and
+    /// checking cancellation through `pulse`.
+    pub fn gzip_compress_with_pulse(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<usize, CompressionError> {
+        let outer_stop: Option<&dyn enough::Stop> =
+            if pulse.may_stop() { Some(pulse) } else { None };
+        let live_pulse = if how_far::Report::may_report(pulse) {
+            Some(pulse)
+        } else {
+            None
+        };
+        self.gzip_compress_controlled(input, output, outer_stop, live_pulse)
+    }
+
+    fn gzip_compress_controlled(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        outer_stop: Option<&dyn enough::Stop>,
+        pulse: Option<&dyn how_far::Pulse>,
     ) -> Result<usize, CompressionError> {
         if output.len() < 18 {
             return Err(CompressionError::InsufficientSpace);
@@ -1133,7 +1297,8 @@ impl Compressor {
         };
         output[9] = 0xFF; // OS = unknown
 
-        let compressed_size = self.deflate_compress(input, &mut output[10..], stop)?;
+        let compressed_size =
+            self.deflate_compress_controlled(input, &mut output[10..], outer_stop, pulse)?;
         let total = 10 + compressed_size;
 
         // CRC-32 + ISIZE (8 bytes)
@@ -1171,7 +1336,7 @@ impl Compressor {
         stop: impl enough::Stop,
     ) -> Result<usize, CompressionError> {
         let stop = (&stop as &dyn enough::Stop).live();
-        self.deflate_compress_chunk(input, 0, is_last, output, stop)
+        self.deflate_compress_chunk_with_budget(input, 0, is_last, output, stop)
     }
 
     /// Like [`deflate_compress_segment`](Self::deflate_compress_segment) for
@@ -1190,9 +1355,47 @@ impl Compressor {
         let stop = (&stop as &dyn enough::Stop).live();
         let from = data_start.saturating_sub(WINDOW);
         if self.level.strategy() == InternalStrategy::FullOptimal {
-            return self.deflate_compress_chunk(&input[data_start..], 0, is_last, output, stop);
+            return self.deflate_compress_chunk_with_budget(
+                &input[data_start..],
+                0,
+                is_last,
+                output,
+                stop,
+            );
         }
-        self.deflate_compress_chunk(&input[from..], data_start - from, is_last, output, stop)
+        self.deflate_compress_chunk_with_budget(
+            &input[from..],
+            data_start - from,
+            is_last,
+            output,
+            stop,
+        )
+    }
+
+    fn deflate_compress_chunk_with_budget(
+        &mut self,
+        input: &[u8],
+        chunk_start: usize,
+        is_last_chunk: bool,
+        output: &mut [u8],
+        outer_stop: Option<&dyn enough::Stop>,
+    ) -> Result<usize, CompressionError> {
+        self.last_time_budget_expired = false;
+        let time_budget = self.time_budget.clone();
+        let deadline = time_budget
+            .as_ref()
+            .map(|budget| ActiveDeadline::new(budget, outer_stop));
+        let soft_timeout = deadline.is_some();
+        let active_stop: Option<&dyn enough::Stop> = match &deadline {
+            Some(d) => Some(d),
+            None => outer_stop,
+        };
+        let ctl = Control::new(active_stop, soft_timeout, None);
+        let result = self.deflate_compress_chunk(input, chunk_start, is_last_chunk, output, ctl);
+        if let Some(d) = &deadline {
+            self.last_time_budget_expired = d.is_expired();
+        }
+        result
     }
 
     /// Upper bound on [`deflate_compress_segment`](Self::deflate_compress_segment)
@@ -2160,7 +2363,7 @@ impl Compressor {
         &mut self,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         let needs_reset = self.ht_mf.is_some();
         let short = cfg!(any(
@@ -2180,9 +2383,9 @@ impl Compressor {
             HT_MATCHFINDER_MIN_MATCH_LEN as usize,
         );
         let result = if short {
-            self.compress_fastest_inner::<true>(&mut mf, os, input, stop, needs_reset)
+            self.compress_fastest_inner::<true>(&mut mf, os, input, ctl, needs_reset)
         } else {
-            self.compress_fastest_inner::<false>(&mut mf, os, input, stop, needs_reset)
+            self.compress_fastest_inner::<false>(&mut mf, os, input, ctl, needs_reset)
         };
         // Restore on every path: an early return (stop, full output) must
         // leave the compressor reusable.
@@ -2195,7 +2398,7 @@ impl Compressor {
         mf: &mut HtMatchfinder,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
         needs_reset: bool,
     ) -> Result<(), CompressionError> {
         if needs_reset {
@@ -2229,7 +2432,11 @@ impl Compressor {
         let mut next_hash = 0u32;
 
         while in_next < in_end && !os.overflow {
-            stop.check()?;
+            if ctl.poll()? == PollAction::SoftTimeout {
+                Self::write_uncompressed(os, &input[in_next..in_end], !self.force_nonfinal);
+                ctl.advance(in_end - in_next);
+                return Ok(());
+            }
             let in_block_begin = in_next;
             let in_max_block_end =
                 choose_max_block_end(in_next, in_end, FAST_SOFT_MAX_BLOCK_LENGTH);
@@ -2238,7 +2445,22 @@ impl Compressor {
             self.freqs.reset();
             self.sequences[0].litrunlen_and_length = 0;
 
+            let mut next_stop_check = ctl
+                .stop
+                .map_or(usize::MAX, |_| in_next + STOP_CHECK_INTERVAL);
             while in_next < in_max_block_end && seq_idx < FAST_SEQ_STORE_LENGTH {
+                if in_next >= next_stop_check {
+                    if ctl.poll()? == PollAction::SoftTimeout {
+                        Self::write_uncompressed(
+                            os,
+                            &input[in_block_begin..in_end],
+                            !self.force_nonfinal,
+                        );
+                        ctl.advance(in_end - in_block_begin);
+                        return Ok(());
+                    }
+                    next_stop_check = in_next + STOP_CHECK_INTERVAL;
+                }
                 let remaining = in_end - in_next;
                 let max_len = remaining.min(DEFLATE_MAX_MATCH_LEN as usize) as u32;
                 let nice_len = max_len.min(self.nice_match_length);
@@ -2295,6 +2517,7 @@ impl Compressor {
                 &self.static_codes,
                 is_final,
             );
+            ctl.advance(block_length);
         }
 
         Ok(())
@@ -2312,13 +2535,13 @@ impl Compressor {
         &mut self,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         let mut mf = self
             .turbo_mf
             .take()
             .expect("turbo_mf is present between calls");
-        let result = self.compress_static_turbo_inner(&mut mf, os, input, stop);
+        let result = self.compress_static_turbo_inner(&mut mf, os, input, ctl);
         // Restore on every path: an early return (stop, full output) must
         // leave the compressor reusable.
         self.turbo_mf = Some(mf);
@@ -2330,7 +2553,7 @@ impl Compressor {
         mf: &mut TurboMatchfinder,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         use crate::fast_bytes::load_u32_le;
 
@@ -2367,7 +2590,11 @@ impl Compressor {
         let nice_len = self.nice_match_length;
 
         while in_next < in_end && !os.overflow {
-            stop.check()?;
+            if ctl.poll()? == PollAction::SoftTimeout {
+                Self::write_uncompressed(os, &input[in_next..in_end], !self.force_nonfinal);
+                ctl.advance(in_end - in_next);
+                return Ok(());
+            }
 
             let in_block_begin = in_next;
             let in_max_block_end =
@@ -2433,7 +2660,19 @@ impl Compressor {
                     // Sync locals back before checking (stop may return Err)
                     os.bitbuf = bitbuf;
                     os.bitcount = bitcount;
-                    stop.check()?;
+                    if ctl.poll()? == PollAction::SoftTimeout {
+                        os.pos = saved_pos;
+                        os.bitbuf = saved_bitbuf;
+                        os.bitcount = saved_bitcount;
+                        os.overflow = false;
+                        Self::write_uncompressed(
+                            os,
+                            &input[in_block_begin..in_end],
+                            !self.force_nonfinal,
+                        );
+                        ctl.advance(in_end - in_block_begin);
+                        return Ok(());
+                    }
                     next_stop_check = in_next + STOP_CHECK_INTERVAL;
                 }
 
@@ -2520,6 +2759,7 @@ impl Compressor {
                     is_final_actual,
                 );
             }
+            ctl.advance(block_length);
         }
 
         Ok(())
@@ -2562,13 +2802,13 @@ impl Compressor {
         &mut self,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         let mut mf = self
             .turbo_mf
             .take()
             .expect("turbo_mf is present between calls");
-        let result = self.compress_turbo_inner(&mut mf, os, input, stop);
+        let result = self.compress_turbo_inner(&mut mf, os, input, ctl);
         // Restore on every path: an early return (stop, full output) must
         // leave the compressor reusable.
         self.turbo_mf = Some(mf);
@@ -2580,7 +2820,7 @@ impl Compressor {
         mf: &mut TurboMatchfinder,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         mf.init();
 
@@ -2604,7 +2844,11 @@ impl Compressor {
         }
 
         while in_next < in_end && !os.overflow {
-            stop.check()?;
+            if ctl.poll()? == PollAction::SoftTimeout {
+                Self::write_uncompressed(os, &input[in_next..in_end], !self.force_nonfinal);
+                ctl.advance(in_end - in_next);
+                return Ok(());
+            }
             let in_block_begin = in_next;
             let in_max_block_end =
                 choose_max_block_end(in_next, in_end, FAST_SOFT_MAX_BLOCK_LENGTH);
@@ -2625,7 +2869,15 @@ impl Compressor {
             let mut next_stop_check = in_next + STOP_CHECK_INTERVAL;
             while in_next < in_max_block_end && seq_idx < FAST_SEQ_STORE_LENGTH {
                 if in_next >= next_stop_check {
-                    stop.check()?;
+                    if ctl.poll()? == PollAction::SoftTimeout {
+                        Self::write_uncompressed(
+                            os,
+                            &input[in_block_begin..in_end],
+                            !self.force_nonfinal,
+                        );
+                        ctl.advance(in_end - in_block_begin);
+                        return Ok(());
+                    }
                     next_stop_check = in_next + STOP_CHECK_INTERVAL;
                 }
 
@@ -2685,6 +2937,7 @@ impl Compressor {
                 &self.static_codes,
                 is_final,
             );
+            ctl.advance(block_length);
         }
 
         Ok(())
@@ -2699,13 +2952,13 @@ impl Compressor {
         &mut self,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         let mut mf = self
             .fast_ht_mf
             .take()
             .expect("fast_ht_mf is present between calls");
-        let result = self.compress_fast_ht_inner(FastHtMatchfinder::new(&mut mf), os, input, stop);
+        let result = self.compress_fast_ht_inner(FastHtMatchfinder::new(&mut mf), os, input, ctl);
         // Restore on every path: an early return (stop, full output) must
         // leave the compressor reusable.
         self.fast_ht_mf = Some(mf);
@@ -2717,7 +2970,7 @@ impl Compressor {
         mut mf: FastHtMatchfinder<'_>,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         mf.init();
 
@@ -2741,7 +2994,11 @@ impl Compressor {
         }
 
         while in_next < in_end && !os.overflow {
-            stop.check()?;
+            if ctl.poll()? == PollAction::SoftTimeout {
+                Self::write_uncompressed(os, &input[in_next..in_end], !self.force_nonfinal);
+                ctl.advance(in_end - in_next);
+                return Ok(());
+            }
             let in_block_begin = in_next;
             let in_max_block_end =
                 choose_max_block_end(in_next, in_end, FAST_SOFT_MAX_BLOCK_LENGTH);
@@ -2762,7 +3019,15 @@ impl Compressor {
             let mut next_stop_check = in_next + STOP_CHECK_INTERVAL;
             while in_next < in_max_block_end && seq_idx < FAST_SEQ_STORE_LENGTH {
                 if in_next >= next_stop_check {
-                    stop.check()?;
+                    if ctl.poll()? == PollAction::SoftTimeout {
+                        Self::write_uncompressed(
+                            os,
+                            &input[in_block_begin..in_end],
+                            !self.force_nonfinal,
+                        );
+                        ctl.advance(in_end - in_block_begin);
+                        return Ok(());
+                    }
                     next_stop_check = in_next + STOP_CHECK_INTERVAL;
                 }
 
@@ -2822,6 +3087,7 @@ impl Compressor {
                 &self.static_codes,
                 is_final,
             );
+            ctl.advance(block_length);
         }
 
         Ok(())
@@ -2835,7 +3101,7 @@ impl Compressor {
         &mut self,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         self.reserve_greedy_sequences(
             input.len() - self.chunk_start,
@@ -2858,7 +3124,7 @@ impl Compressor {
             let mut table = table.short::<false, 1>(needs_reset);
             #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
             let mut table = table.sections::<true>(needs_reset);
-            let result = self.compress_greedy_inner::<_, false, false>(&mut table, os, input, stop);
+            let result = self.compress_greedy_inner::<_, false, false>(&mut table, os, input, ctl);
             self.hc_mf = Some(mf);
             return result;
         }
@@ -2871,11 +3137,11 @@ impl Compressor {
                 #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
                 let table = &mut table.sections::<false>(true);
                 self.compress_greedy_inner::<_, false, { cfg!(target_arch = "x86_64") }>(
-                    table, os, input, stop,
+                    table, os, input, ctl,
                 )
             }
             HcMatchfinder::Packed(table) => {
-                self.compress_greedy_inner::<_, true, false>(table, os, input, stop)
+                self.compress_greedy_inner::<_, true, false>(table, os, input, ctl)
             }
         };
         // Restore on every path: an early return (stop, full output) must
@@ -2889,7 +3155,7 @@ impl Compressor {
         mf: &mut M,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         mf.init();
 
@@ -2930,7 +3196,11 @@ impl Compressor {
         }
 
         while cursor.position < in_end && !os.overflow {
-            stop.check()?;
+            if ctl.poll()? == PollAction::SoftTimeout {
+                Self::write_uncompressed(os, &input[cursor.position..in_end], !self.force_nonfinal);
+                ctl.advance(in_end - cursor.position);
+                return Ok(());
+            }
             let in_block_begin = cursor.position;
             let in_max_block_end =
                 choose_max_block_end(in_block_begin, in_end, SOFT_MAX_BLOCK_LENGTH);
@@ -2951,8 +3221,9 @@ impl Compressor {
             } else {
                 usize::MAX
             };
-            let mut next_stop_check =
-                stop.map_or(usize::MAX, |_| in_block_begin + STOP_CHECK_INTERVAL);
+            let mut next_stop_check = ctl
+                .stop
+                .map_or(usize::MAX, |_| in_block_begin + STOP_CHECK_INTERVAL);
             // The hot loop can pass all byte-based checks with one comparison.
             let mut next_checkpoint = in_max_block_end.min(next_split_check).min(next_stop_check);
             loop {
@@ -3015,15 +3286,26 @@ impl Compressor {
                     }
                 }
                 if in_next >= next_stop_check {
-                    let result = stop.check();
-                    if result.is_err() {
-                        tally_greedy_offsets(
-                            &mut self.freqs,
-                            &mut self.sequences[..cursor.sequence],
-                        );
-                        self.split_stats.update_pending_from_freqs(&self.freqs);
+                    match ctl.poll() {
+                        Ok(PollAction::Continue) => {}
+                        Ok(PollAction::SoftTimeout) => {
+                            Self::write_uncompressed(
+                                os,
+                                &input[in_block_begin..in_end],
+                                !self.force_nonfinal,
+                            );
+                            ctl.advance(in_end - in_block_begin);
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            tally_greedy_offsets(
+                                &mut self.freqs,
+                                &mut self.sequences[..cursor.sequence],
+                            );
+                            self.split_stats.update_pending_from_freqs(&self.freqs);
+                            return Err(e);
+                        }
                     }
-                    result?;
                     next_stop_check = in_next + STOP_CHECK_INTERVAL;
                 }
                 next_checkpoint = in_max_block_end.min(next_split_check).min(next_stop_check);
@@ -3043,6 +3325,7 @@ impl Compressor {
                 &self.static_codes,
                 is_final,
             );
+            ctl.advance(block_length);
         }
 
         Ok(())
@@ -3080,7 +3363,7 @@ impl Compressor {
         &mut self,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         #[cfg(target_arch = "x86_64")]
         if self.max_search_depth == 16 {
@@ -3097,13 +3380,13 @@ impl Compressor {
             if use_packed {
                 // Keep the sequence allocation proportional to the input.
                 self.prepare_lazy_sequences(data.len(), true);
-                return self.compress_lazy_long_shallow_packed_x86(os, input, stop);
+                return self.compress_lazy_long_shallow_packed_x86(os, input, ctl);
             }
             if input.len() < MATCHFINDER_WINDOW_SIZE as usize
                 && matches!(self.hc_mf, Some(HcMatchfinder::Packed(_)))
             {
                 self.prepare_lazy_sequences(data.len(), true);
-                return self.compress_lazy_short_packed::<false, false, 1>(os, input, stop);
+                return self.compress_lazy_short_packed::<false, false, 1>(os, input, ctl);
             }
         }
         #[cfg(target_arch = "x86_64")]
@@ -3126,9 +3409,9 @@ impl Compressor {
                     && self.max_search_depth >= MIN_PACKED_CHAIN_DEPTH
                     && !mostly_repeated_words::<2>(&input[self.chunk_start..]))
             {
-                return self.compress_lazy_short_scan_x86(os, input, stop);
+                return self.compress_lazy_short_scan_x86(os, input, ctl);
             }
-            return self.compress_lazy_short_x86(os, input, stop);
+            return self.compress_lazy_short_x86(os, input, ctl);
         }
         #[cfg(target_arch = "x86_64")]
         if input.len() <= MATCHFINDER_WINDOW_SIZE as usize
@@ -3138,7 +3421,7 @@ impl Compressor {
             && (self.max_search_depth > PACKED_REPEAT_SCREEN_DEPTH
                 || !mostly_repeated_words::<2>(&input[self.chunk_start..]))
         {
-            return self.compress_lazy_packed_reused_x86(os, input, stop);
+            return self.compress_lazy_packed_reused_x86(os, input, ctl);
         }
         #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
         {
@@ -3148,13 +3431,13 @@ impl Compressor {
                 && self.max_search_depth >= MIN_PACKED_CHAIN_DEPTH
                 && !mostly_repeated_words::<2>(&input[self.chunk_start..])
             {
-                return self.compress_lazy_short_packed::<false, true, 4>(os, input, stop);
+                return self.compress_lazy_short_packed::<false, true, 4>(os, input, ctl);
             }
             // A fresh short table can skip clearing heads even on tiny inputs.
             let use_short = input.len() < MATCHFINDER_WINDOW_SIZE as usize
                 && (input.len() >= 512 || self.hc_mf.is_none());
             if use_short && !matches!(self.hc_mf, Some(HcMatchfinder::Packed(_))) {
-                return self.compress_lazy_short(os, input, stop);
+                return self.compress_lazy_short(os, input, ctl);
             }
         }
         #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
@@ -3163,7 +3446,7 @@ impl Compressor {
             && input.len().saturating_sub(self.chunk_start) >= MATCHFINDER_WINDOW_SIZE as usize
             && png_lazy_prefers_run_updates::<3>(&input[self.chunk_start..])
         {
-            return self.compress_png_lazy_single_runs(os, input, stop);
+            return self.compress_png_lazy_single_runs(os, input, ctl);
         }
         #[cfg(target_arch = "x86_64")]
         if self.level.png_family && (10..=13).contains(&self.level.effort) {
@@ -3177,12 +3460,12 @@ impl Compressor {
                 }
             {
                 if self.level.effort <= 11 {
-                    return self.compress_png_lazy_single_runs(os, input, stop);
+                    return self.compress_png_lazy_single_runs(os, input, ctl);
                 }
-                return self.compress_png_lazy_runs_x86(os, input, stop);
+                return self.compress_png_lazy_runs_x86(os, input, ctl);
             }
         }
-        self.compress_lazy_generic(os, input, false, stop)
+        self.compress_lazy_generic(os, input, false, ctl)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -3191,9 +3474,9 @@ impl Compressor {
         &mut self,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
-        self.compress_lazy_short::<false, 1>(os, input, stop)
+        self.compress_lazy_short::<false, 1>(os, input, ctl)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -3202,15 +3485,15 @@ impl Compressor {
         &mut self,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         // Keep the smaller allocation through half a window. At a quarter
         // window, this allocation has room for four links per position.
         if input.len() <= MATCHFINDER_WINDOW_SIZE as usize / 4 {
-            return self.compress_lazy_short::<true, 4>(os, input, stop);
+            return self.compress_lazy_short::<true, 4>(os, input, ctl);
         }
         if input.len() <= MATCHFINDER_WINDOW_SIZE as usize / 2 {
-            return self.compress_lazy_short::<true, 2>(os, input, stop);
+            return self.compress_lazy_short::<true, 2>(os, input, ctl);
         }
         if self.hc_mf.is_none()
             && self.max_search_depth >= MIN_PACKED_CHAIN_DEPTH
@@ -3225,12 +3508,12 @@ impl Compressor {
                 os,
                 input,
                 false,
-                stop,
+                ctl,
             );
             self.hc_mf = Some(HcMatchfinder::Packed(table));
             return result;
         }
-        self.compress_lazy_short::<true, 1>(os, input, stop)
+        self.compress_lazy_short::<true, 1>(os, input, ctl)
     }
 
     // Isolate the single-window encoding from the rebased and packed parsers.
@@ -3247,7 +3530,7 @@ impl Compressor {
         &mut self,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         let (mut mf, needs_reset) = match self.hc_mf.take() {
             Some(mf) => (mf, true),
@@ -3261,7 +3544,7 @@ impl Compressor {
         #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
         let mut table = table.sections::<true>(needs_reset);
         let result =
-            self.compress_lazy_generic_inner::<_, false, false>(&mut table, os, input, false, stop);
+            self.compress_lazy_generic_inner::<_, false, false>(&mut table, os, input, false, ctl);
         self.hc_mf = Some(mf);
         result
     }
@@ -3276,14 +3559,14 @@ impl Compressor {
         os: &mut OutputBitstream<'_>,
         input: &[u8],
         lazy2: bool,
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
         if lazy2
             && matches!(self.hc_mf, Some(HcMatchfinder::Packed(_)))
             && self.use_short_double_lazy(input)
         {
-            return self.compress_lazy_short_packed::<true, true, 4>(os, input, stop);
+            return self.compress_lazy_short_packed::<true, true, 4>(os, input, ctl);
         }
         // Single links help run-heavy inputs at this depth in general-purpose
         // mode. PNG's deeper lazy searches benefit from packed links.
@@ -3346,15 +3629,15 @@ impl Compressor {
                         os,
                         input,
                         lazy2,
-                        stop,
+                        ctl,
                     )
                 }
                 HcMatchfinder::Single(table) => self
-                    .compress_lazy_generic_inner::<_, false, false>(table, os, input, lazy2, stop),
+                    .compress_lazy_generic_inner::<_, false, false>(table, os, input, lazy2, ctl),
                 // On Apple Silicon the cached probe pays off in deeper double-lazy chains.
                 #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
                 HcMatchfinder::Packed(table) if lazy2 => {
-                    self.compress_lazy_generic_inner::<_, true, true>(table, os, input, lazy2, stop)
+                    self.compress_lazy_generic_inner::<_, true, true>(table, os, input, lazy2, ctl)
                 }
                 // On Apple Silicon, batching pays when runs dominate the input.
                 #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
@@ -3364,12 +3647,13 @@ impl Compressor {
                         && (12..=13).contains(&self.level.effort)
                         && mostly_repeated_words::<3>(&input[self.chunk_start..]) =>
                 {
-                    self.compress_lazy_inner::<_, true, false, true>(table, os, input, false, stop)
+                    self.compress_lazy_inner::<_, true, false, true>(table, os, input, false, ctl)
                 }
-                HcMatchfinder::Packed(table) if use_packed => self
-                    .compress_lazy_generic_inner::<_, true, false>(table, os, input, lazy2, stop),
+                HcMatchfinder::Packed(table) if use_packed => {
+                    self.compress_lazy_generic_inner::<_, true, false>(table, os, input, lazy2, ctl)
+                }
                 HcMatchfinder::Packed(table) => self
-                    .compress_lazy_generic_inner::<_, false, false>(table, os, input, lazy2, stop),
+                    .compress_lazy_generic_inner::<_, false, false>(table, os, input, lazy2, ctl),
             };
         // Restore on every path: an early return (stop, full output) must
         // leave the compressor reusable.
@@ -3383,12 +3667,12 @@ impl Compressor {
         &mut self,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         if !matches!(self.hc_mf, Some(HcMatchfinder::Packed(_))) {
             self.hc_mf = Some(HcMatchfinder::Packed(HcTable::new_packed_zeroed()));
         }
-        self.compress_lazy_retained_packed_x86::<false, false>(os, input, stop)
+        self.compress_lazy_retained_packed_x86::<false, false>(os, input, ctl)
     }
 
     #[cfg(any(
@@ -3404,7 +3688,7 @@ impl Compressor {
         &mut self,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         let Some(HcMatchfinder::Packed(mut table)) = self.hc_mf.take() else {
             unreachable!("short lazy parsing requires retained packed storage");
@@ -3415,7 +3699,7 @@ impl Compressor {
             os,
             input,
             LAZY2,
-            stop,
+            ctl,
         );
         self.hc_mf = Some(HcMatchfinder::Packed(table));
         result
@@ -3463,16 +3747,16 @@ impl Compressor {
         &mut self,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         if matches!(self.hc_mf, Some(HcMatchfinder::Single(_))) {
             self.hc_mf = Some(HcMatchfinder::new(true));
         }
         self.prepare_double_lazy_sequences_x86(input.len().saturating_sub(self.chunk_start));
         if self.use_short_double_lazy(input) {
-            return self.compress_lazy_short_packed::<true, true, 4>(os, input, stop);
+            return self.compress_lazy_short_packed::<true, true, 4>(os, input, ctl);
         }
-        self.compress_lazy_retained_packed_x86::<true, false>(os, input, stop)
+        self.compress_lazy_retained_packed_x86::<true, false>(os, input, ctl)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -3481,7 +3765,7 @@ impl Compressor {
         &mut self,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         let Some(HcMatchfinder::Packed(table)) = self.hc_mf.take() else {
             unreachable!("packed parsing requires a packed chain table");
@@ -3490,7 +3774,7 @@ impl Compressor {
         debug_assert!(input.len() <= MATCHFINDER_WINDOW_SIZE as usize);
         let mut table = table.with_fixed_window::<true>();
         let result =
-            self.compress_lazy_generic_inner::<_, true, true>(&mut table, os, input, false, stop);
+            self.compress_lazy_generic_inner::<_, true, true>(&mut table, os, input, false, ctl);
         self.hc_mf = Some(HcMatchfinder::Packed(table.with_fixed_window::<false>()));
         result
     }
@@ -3501,14 +3785,14 @@ impl Compressor {
         &mut self,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         let mut mf = self.hc_mf.take().expect("hc_mf is present between calls");
         let HcMatchfinder::Packed(table) = &mut mf else {
             unreachable!("packed parsing requires a packed chain table")
         };
         let result =
-            self.compress_lazy_inner::<_, true, LAZY2, BULK_RUNS>(table, os, input, LAZY2, stop);
+            self.compress_lazy_inner::<_, true, LAZY2, BULK_RUNS>(table, os, input, LAZY2, ctl);
         self.hc_mf = Some(mf);
         result
     }
@@ -3519,13 +3803,13 @@ impl Compressor {
         &mut self,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         self.prepare_lazy_sequences(input.len() - self.chunk_start, true);
         if !matches!(self.hc_mf, Some(HcMatchfinder::Packed(_))) {
             self.hc_mf = Some(HcMatchfinder::new(true));
         }
-        self.compress_lazy_retained_packed_x86::<false, true>(os, input, stop)
+        self.compress_lazy_retained_packed_x86::<false, true>(os, input, ctl)
     }
 
     #[cfg(any(
@@ -3537,7 +3821,7 @@ impl Compressor {
         &mut self,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         self.prepare_lazy_sequences(input.len() - self.chunk_start, false);
         let mut mf = self
@@ -3555,14 +3839,14 @@ impl Compressor {
                     os,
                     input,
                     false,
-                    stop,
+                    ctl,
                 )
             }
             HcMatchfinder::Single(table) => {
-                self.compress_lazy_inner::<_, false, false, true>(table, os, input, false, stop)
+                self.compress_lazy_inner::<_, false, false, true>(table, os, input, false, ctl)
             }
             HcMatchfinder::Packed(table) => {
-                self.compress_lazy_inner::<_, false, false, true>(table, os, input, false, stop)
+                self.compress_lazy_inner::<_, false, false, true>(table, os, input, false, ctl)
             }
         };
         self.hc_mf = Some(mf);
@@ -3577,9 +3861,9 @@ impl Compressor {
         os: &mut OutputBitstream<'_>,
         input: &[u8],
         lazy2: bool,
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
-        self.compress_lazy_inner::<_, PACKED, CACHE_TAIL, false>(mf, os, input, lazy2, stop)
+        self.compress_lazy_inner::<_, PACKED, CACHE_TAIL, false>(mf, os, input, lazy2, ctl)
     }
 
     #[cfg_attr(target_arch = "x86_64", inline(always))]
@@ -3594,7 +3878,7 @@ impl Compressor {
         os: &mut OutputBitstream<'_>,
         input: &[u8],
         lazy2: bool,
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         mf.init();
         if let Some(g) = self.runs_guard.as_deref_mut() {
@@ -3642,7 +3926,11 @@ impl Compressor {
         }
 
         while in_next < in_end && !os.overflow {
-            stop.check()?;
+            if ctl.poll()? == PollAction::SoftTimeout {
+                Self::write_uncompressed(os, &input[in_next..in_end], !self.force_nonfinal);
+                ctl.advance(in_end - in_next);
+                return Ok(());
+            }
             let in_block_begin = in_next;
             // PNG lazy efforts share fixed blocks with the runs-only guard.
             // The block cap keeps their matches within the sequence store.
@@ -3707,7 +3995,15 @@ impl Compressor {
                     self.grow_double_lazy_sequences_x86();
                 }
                 if in_next >= next_stop_check {
-                    stop.check()?;
+                    if ctl.poll()? == PollAction::SoftTimeout {
+                        Self::write_uncompressed(
+                            os,
+                            &input[in_block_begin..in_end],
+                            !self.force_nonfinal,
+                        );
+                        ctl.advance(in_end - in_block_begin);
+                        return Ok(());
+                    }
                     next_stop_check = in_next + STOP_CHECK_INTERVAL;
                 }
                 // Recalculate min_len periodically based on actual frequency distribution
@@ -3937,9 +4233,9 @@ impl Compressor {
                     &self.freqs,
                     &mut self.codes,
                     &self.static_codes,
-                    stop,
-                )? {
-                    Some(true) => {
+                    ctl.stop,
+                ) {
+                    Ok(Some(true)) => {
                         let (seqs, freqs, codes) = g.parse();
                         block::finish_block_with_codes(
                             os,
@@ -3951,9 +4247,10 @@ impl Compressor {
                             &self.static_codes,
                             is_final,
                         );
+                        ctl.advance(block_length);
                         continue;
                     }
-                    Some(false) => {
+                    Ok(Some(false)) => {
                         block::finish_block_with_codes(
                             os,
                             &input[in_block_begin..],
@@ -3964,9 +4261,12 @@ impl Compressor {
                             &self.static_codes,
                             is_final,
                         );
+                        ctl.advance(block_length);
                         continue;
                     }
-                    None => {}
+                    Ok(None) => {}
+                    Err(CompressionError::Stopped(r)) if ctl.soft_timeout && r.is_timed_out() => {}
+                    Err(e) => return Err(e),
                 }
             }
             finish_block(
@@ -3979,6 +4279,7 @@ impl Compressor {
                 &self.static_codes,
                 is_final,
             );
+            ctl.advance(block_length);
         }
 
         Ok(())
@@ -3992,13 +4293,13 @@ impl Compressor {
         &mut self,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         let mut ns = self
             .near_optimal
             .take()
             .expect("near_optimal is present between calls");
-        let result = self.compress_near_optimal_inner(&mut ns, os, input, stop);
+        let result = self.compress_near_optimal_inner(&mut ns, os, input, ctl);
         // Restore on every path: an early return (stop, full output) must
         // leave the compressor reusable.
         self.near_optimal = Some(ns);
@@ -4010,7 +4311,7 @@ impl Compressor {
         ns: &mut NearOptimalState,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<(), CompressionError> {
         ns.bt_mf.init(input);
         if let Some(g) = self.runs_guard.as_deref_mut() {
@@ -4065,7 +4366,11 @@ impl Compressor {
         init_stats(&mut self.split_stats, ns);
 
         loop {
-            stop.check()?;
+            if ctl.poll()? == PollAction::SoftTimeout {
+                Self::write_uncompressed(os, &input[in_block_begin..in_end], !self.force_nonfinal);
+                ctl.advance(in_end - in_block_begin);
+                return Ok(());
+            }
             // Starting a new DEFLATE block
             let in_max_block_end = if shared_blocks {
                 // Segments from the input alone bound every block; inside a
@@ -4100,7 +4405,15 @@ impl Compressor {
             let mut next_stop_check = in_next + STOP_CHECK_INTERVAL;
             loop {
                 if in_next >= next_stop_check {
-                    stop.check()?;
+                    if ctl.poll()? == PollAction::SoftTimeout {
+                        Self::write_uncompressed(
+                            os,
+                            &input[in_block_begin..in_end],
+                            !self.force_nonfinal,
+                        );
+                        ctl.advance(in_end - in_block_begin);
+                        return Ok(());
+                    }
                     next_stop_check = in_next + STOP_CHECK_INTERVAL;
                 }
 
@@ -4262,7 +4575,9 @@ impl Compressor {
                             input,
                             begin: in_block_begin,
                         }),
-                );
+                    ctl,
+                )?;
+                ctl.advance(block_length as usize);
 
                 #[cfg(test)]
                 self.test_block_ends.push(in_block_end);
@@ -4307,7 +4622,9 @@ impl Compressor {
                             input,
                             begin: in_block_begin,
                         }),
-                );
+                    ctl,
+                )?;
+                ctl.advance(block_length as usize);
 
                 #[cfg(test)]
                 self.test_block_ends.push(in_next);
@@ -4339,7 +4656,7 @@ impl Compressor {
         chunk_start: usize,
         is_last_chunk: bool,
         output: &mut [u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: Control<'_>,
     ) -> Result<usize, CompressionError> {
         // Store, empty, or below the passthrough threshold: uncompressed
         // blocks of the data portion (always byte-aligned at the end).
@@ -4348,7 +4665,12 @@ impl Compressor {
             || data_len == 0
             || (chunk_start == 0 && data_len <= self.max_passthrough_size)
         {
-            return deflate_compress_none_chunk(&input[chunk_start..], output, is_last_chunk);
+            if ctl.soft_timeout {
+                let _ = ctl.poll()?;
+            }
+            let n = deflate_compress_none_chunk(&input[chunk_start..], output, is_last_chunk)?;
+            ctl.advance(data_len);
+            return Ok(n);
         }
 
         self.chunk_start = chunk_start;
@@ -4357,19 +4679,19 @@ impl Compressor {
         let mut os = OutputBitstream::new(output);
 
         let result = match self.level.strategy() {
-            InternalStrategy::StaticTurbo => self.compress_static_turbo(&mut os, input, stop),
-            InternalStrategy::Turbo => self.compress_turbo(&mut os, input, stop),
-            InternalStrategy::FastHt => self.compress_fast_ht(&mut os, input, stop),
-            InternalStrategy::HtGreedy => self.compress_fastest(&mut os, input, stop),
-            InternalStrategy::Greedy => self.compress_greedy(&mut os, input, stop),
-            InternalStrategy::Lazy => self.compress_lazy(&mut os, input, stop),
+            InternalStrategy::StaticTurbo => self.compress_static_turbo(&mut os, input, ctl),
+            InternalStrategy::Turbo => self.compress_turbo(&mut os, input, ctl),
+            InternalStrategy::FastHt => self.compress_fast_ht(&mut os, input, ctl),
+            InternalStrategy::HtGreedy => self.compress_fastest(&mut os, input, ctl),
+            InternalStrategy::Greedy => self.compress_greedy(&mut os, input, ctl),
+            InternalStrategy::Lazy => self.compress_lazy(&mut os, input, ctl),
             #[cfg(target_arch = "x86_64")]
-            InternalStrategy::Lazy2 => self.compress_lazy2_x86(&mut os, input, stop),
+            InternalStrategy::Lazy2 => self.compress_lazy2_x86(&mut os, input, ctl),
             #[cfg(not(target_arch = "x86_64"))]
-            InternalStrategy::Lazy2 => self.compress_lazy_generic(&mut os, input, true, stop),
-            InternalStrategy::NearOptimal => self.compress_near_optimal(&mut os, input, stop),
-            InternalStrategy::Png(params) => self.compress_png(&mut os, input, params, stop),
-            InternalStrategy::PngUltra => self.compress_png_ultra(&mut os, input, stop),
+            InternalStrategy::Lazy2 => self.compress_lazy_generic(&mut os, input, true, ctl),
+            InternalStrategy::NearOptimal => self.compress_near_optimal(&mut os, input, ctl),
+            InternalStrategy::Png(params) => self.compress_png(&mut os, input, params, ctl),
+            InternalStrategy::PngUltra => self.compress_png_ultra(&mut os, input, ctl),
             InternalStrategy::FullOptimal => {
                 // FullOptimal has no dictionary warm-up; only independent
                 // segments (`chunk_start == 0`) reach here.
@@ -4380,7 +4702,7 @@ impl Compressor {
                     &input[chunk_start..],
                     iterations,
                     is_last_chunk,
-                    stop,
+                    ctl,
                 )
             }
             InternalStrategy::Store => unreachable!(),
@@ -4523,6 +4845,39 @@ impl Compressor {
         num_threads: usize,
         stop: impl enough::Stop,
     ) -> Result<usize, CompressionError> {
+        let stop = (&stop as &dyn enough::Stop).live();
+        self.gzip_compress_parallel_controlled(input, output, num_threads, stop, None)
+    }
+
+    /// Compress data in gzip format using multiple threads, reporting bounded
+    /// input-byte progress and checking cancellation through `pulse`.
+    #[cfg(feature = "threads")]
+    pub fn gzip_compress_parallel_with_pulse(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        num_threads: usize,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<usize, CompressionError> {
+        let outer_stop: Option<&dyn enough::Stop> =
+            if pulse.may_stop() { Some(pulse) } else { None };
+        let live_pulse = if how_far::Report::may_report(pulse) {
+            Some(pulse)
+        } else {
+            None
+        };
+        self.gzip_compress_parallel_controlled(input, output, num_threads, outer_stop, live_pulse)
+    }
+
+    #[cfg(feature = "threads")]
+    fn gzip_compress_parallel_controlled(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        num_threads: usize,
+        outer_stop: Option<&dyn enough::Stop>,
+        pulse: Option<&dyn how_far::Pulse>,
+    ) -> Result<usize, CompressionError> {
         use crate::checksum::crc32_combine;
         use alloc::vec;
         use alloc::vec::Vec;
@@ -4537,8 +4892,26 @@ impl Compressor {
             || input.len() < 32 * 1024
             || level.strategy() == InternalStrategy::FullOptimal
         {
-            return self.gzip_compress(input, output, stop);
+            return self.gzip_compress_controlled(input, output, outer_stop, pulse);
         }
+
+        self.last_time_budget_expired = false;
+        let progress = ByteProgress::new(pulse, input.len());
+        let progress_ref = if pulse.is_some() {
+            Some(&progress)
+        } else {
+            None
+        };
+        let time_budget = self.time_budget.clone();
+        let deadline = time_budget
+            .as_ref()
+            .map(|budget| ActiveDeadline::new(budget, outer_stop));
+        let soft_timeout = deadline.is_some();
+        let active_stop: Option<&dyn enough::Stop> = match &deadline {
+            Some(d) => Some(d),
+            None => outer_stop,
+        };
+        let shared_ctl = Control::new(active_stop, soft_timeout, progress_ref);
 
         const DICT_SIZE: usize = 32 * 1024; // MATCHFINDER_WINDOW_SIZE
 
@@ -4567,7 +4940,6 @@ impl Compressor {
                 let handles: Vec<_> = chunks
                     .iter()
                     .map(|&(dict_start, data_start, data_end, is_last)| {
-                        let stop = (&stop as &dyn enough::Stop).live();
                         s.spawn(move || {
                             let mut c = Compressor::new(level);
                             let chunk_input = &input[dict_start..data_end];
@@ -4578,14 +4950,14 @@ impl Compressor {
                             let chunk_crc = crc32(0, &input[data_start..data_end]);
 
                             // Compress chunk.
-                            let bound = Compressor::deflate_compress_bound(chunk_input.len()) + 5;
+                            let bound = Compressor::deflate_compress_segment_bound(data_len);
                             let mut buf = vec![0u8; bound];
                             let size = c.deflate_compress_chunk(
                                 chunk_input,
                                 chunk_start,
                                 is_last,
                                 &mut buf,
-                                stop,
+                                shared_ctl,
                             )?;
                             buf.truncate(size);
 
@@ -4596,6 +4968,10 @@ impl Compressor {
 
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
+
+        if let Some(d) = &deadline {
+            self.last_time_budget_expired = d.is_expired();
+        }
 
         // Assemble gzip output: 10-byte header + concatenated DEFLATE + 8-byte footer.
         let mut total_deflate_size = 0usize;
@@ -4645,6 +5021,7 @@ impl Compressor {
         output[pos..pos + 4].copy_from_slice(&(input.len() as u32).to_le_bytes());
         pos += 4;
 
+        progress.finish_remaining();
         Ok(pos)
     }
 }

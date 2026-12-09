@@ -1601,6 +1601,11 @@ fn lz77_optimal(
     seed: Option<&Lz77Store>,
     stop: Option<&dyn enough::Stop>,
 ) -> Result<Lz77Store, CompressionError> {
+    if let Some(seed) = seed
+        && soft(stop.check())?.is_none()
+    {
+        return Ok(seed.clone());
+    }
     let blocksize = inend - instart;
     let mut lmc = MatchCache::new(blocksize);
     let mut currentstore = Lz77Store::with_capacity(blocksize);
@@ -1871,11 +1876,12 @@ pub(crate) fn compress_full_optimal(
     input: &[u8],
     iterations: u64,
     is_final: bool,
-    stop: Option<&dyn enough::Stop>,
+    ctl: super::budget::Control<'_>,
 ) -> Result<(), CompressionError> {
     if input.is_empty() {
         return Ok(());
     }
+    let stop = ctl.stop;
 
     // Phase 1: Initial byte-based block splitting
     let maxblocks = 15u16;
@@ -1928,11 +1934,12 @@ pub(crate) fn compress_full_optimal(
         if block_end < input.len() {
             lz77_splitpoints.push(combined_lz77.size());
         }
+        ctl.advance(block_end - block_start);
     }
 
     // Phase 3: Second block split attempt on the LZ77 data (matches zenzop)
     let npoints = byte_splitpoints.len();
-    if npoints > 1 || peak {
+    if (npoints > 1 || peak) && soft(stop.check())?.is_some() {
         let mut splitpoints2 = Vec::with_capacity(npoints);
         // Only cancellation errors; a deadline returns the splits found so far.
         blocksplit_lz77(&combined_lz77, maxblocks, &mut splitpoints2, peak, stop)?;

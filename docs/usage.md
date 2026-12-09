@@ -145,7 +145,7 @@ let size = compressor
 Splits input into chunks with 32KB dictionary overlap, compresses in parallel,
 concatenates into a valid gzip stream. Scaling depends on input size and content.
 
-### Cancellation
+### Cancellation, time budgets, and `how-far` progress
 
 All compression and whole-buffer decompression methods accept a `stop` parameter
 implementing the `Stop` trait. Pass `Unstoppable` to disable cancellation, or
@@ -169,6 +169,52 @@ impl Stop for MyStop {
     }
 }
 ```
+
+#### Cooperative time budget
+
+Configure a per-call cooperative time budget on `Compressor` (or
+`png::StripCompressor`) with `with_time_budget` / `set_time_budget`. When the
+budget expires, raw DEFLATE, zlib, gzip, parallel gzip, and strip compression
+finalize the best complete stream built so far (fitting within the documented
+compress bound and carrying exact wrapper checksums) and set
+`time_budget_expired()` to `true`. Hard cancellation (`StopReason::Cancelled`)
+always takes precedence and returns `Err(CompressionError::Stopped(_))`.
+
+- Native `std` targets (and WASI): `TimeBudget::new(Duration::from_millis(25))`
+  uses `std::time::Instant`.
+- Browser WebAssembly (`wasm32-unknown-unknown`) and `no_std`:
+  `TimeBudget::with_clock(duration, || ...)` accepts a caller-provided monotonic
+  clock (e.g., wrapping `performance.now()` in a `Duration`).
+
+**Check granularity and minimum finalization work:**
+
+- Block-based LZ strategies (`Store`, `Turbo`, `FastHt`, `HtGreedy`, `Greedy`,
+  `Lazy`, `Lazy2`, `Png`, `PngUltra`) poll at each block boundary and every
+  16 KiB within a block. On expiry, already-emitted compressed blocks are kept,
+  any completed lazy/PNG block awaiting only its runs-only guard is flushed, and
+  remaining unparsed bytes are emitted as 64 KiB stored blocks in linear time.
+- Near-optimal (`new(23..=30)`, `png(19..=30)`, `libdeflate(10..=12)`) polls
+  every 16 KiB during matchfinding and between backward-DP refinement passes,
+  flushing the best completed DP parse for the current block (or stored blocks
+  if interrupted during matchfinding).
+- Full-optimal (`new(31..=200)`, `png(31..=200)`) polls every 16 KiB, every
+  1,024 hash-chain steps (32,768 cumulative steps), every block-split probe, and
+  every squeeze iteration; on expiry it completes any remaining seed tail as
+  literals, skips remaining DP/re-split passes without allocating additional
+  match caches, and linearly encodes the resulting blocks.
+
+#### `how-far` integration
+
+`how_far::Pulse` already extends `enough::Stop`, so any `&dyn Pulse`, `Stage`,
+`Child`, or `SharedPulse` can be passed directly to existing compression,
+decompression, and scan methods. All error types (`CompressionError`,
+`DecompressionError`, `StreamError`, and `ScanError`) implement
+`enough::AsStopReason` for `finish_phase` / `complete` classification.
+
+For bounded input-byte progress reporting (`Total::Exact(input.len() as u64)`)
+with zero overhead when passing `&NoPulse`, use
+`Compressor::deflate_compress_with_pulse`, `zlib_compress_with_pulse`,
+`gzip_compress_with_pulse`, or `gzip_compress_parallel_with_pulse`.
 
 Streaming decompression doesn't take a `Stop` parameter — the caller controls
 the loop and can stop between `fill()` calls.

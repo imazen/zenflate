@@ -134,6 +134,34 @@ impl StripCompressor {
         }
     }
 
+    /// Configure a cooperative per-strip time budget.
+    ///
+    /// See [`Compressor::with_time_budget`] for clock selection, check
+    /// granularity, and finalization behavior.
+    #[must_use]
+    pub fn with_time_budget(mut self, budget: crate::TimeBudget) -> Self {
+        self.inner.set_time_budget(Some(budget));
+        self
+    }
+
+    /// Set or clear the cooperative per-strip time budget.
+    pub fn set_time_budget(&mut self, budget: Option<crate::TimeBudget>) {
+        self.inner.set_time_budget(budget);
+    }
+
+    /// Return the configured cooperative time budget, if any.
+    #[must_use]
+    pub fn time_budget(&self) -> Option<&crate::TimeBudget> {
+        self.inner.time_budget()
+    }
+
+    /// Returns `true` if the most recent strip compression finalized early
+    /// because its cooperative time budget expired.
+    #[must_use]
+    pub fn time_budget_expired(&self) -> bool {
+        self.inner.time_budget_expired()
+    }
+
     /// The 2-byte zlib header that [`Compressor::zlib_compress`] writes at
     /// this level, to put before the first strip.
     #[must_use]

@@ -21,7 +21,6 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use enough::Stop as _;
 
 use super::Compressor;
 use super::bitstream::OutputBitstream;
@@ -432,7 +431,7 @@ impl Compressor {
         &mut self,
         os: &mut OutputBitstream<'_>,
         input: &[u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: super::budget::Control<'_>,
     ) -> Result<(), CompressionError> {
         let data = &input[self.chunk_start..];
         let mut st = self.png_ultra.take().unwrap();
@@ -441,9 +440,9 @@ impl Compressor {
         st.prepare(pair);
 
         let result = if pair {
-            self.ultra_blocks::<true>(os, data, &st, stop)
+            self.ultra_blocks::<true>(os, data, &st, ctl)
         } else {
-            self.ultra_blocks::<false>(os, data, &st, stop)
+            self.ultra_blocks::<false>(os, data, &st, ctl)
         };
         self.png_ultra = Some(st);
         result
@@ -454,11 +453,15 @@ impl Compressor {
         os: &mut OutputBitstream<'_>,
         data: &[u8],
         st: &UltraState,
-        stop: Option<&dyn enough::Stop>,
+        ctl: super::budget::Control<'_>,
     ) -> Result<(), CompressionError> {
         let mut begin = 0;
         while begin < data.len() && !os.overflow {
-            stop.check()?;
+            if ctl.poll()? == super::budget::PollAction::SoftTimeout {
+                Self::write_uncompressed(os, &data[begin..], !self.force_nonfinal);
+                ctl.advance(data.len() - begin);
+                return Ok(());
+            }
             let end = if data.len() - begin < ULTRA_BLOCK_LEN + ULTRA_BLOCK_LEN / 4 {
                 data.len()
             } else {
@@ -514,6 +517,7 @@ impl Compressor {
                 os.overflow = false;
                 Self::write_uncompressed(os, block, is_final);
             }
+            ctl.advance(block.len());
             begin = end;
         }
         Ok(())

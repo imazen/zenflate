@@ -12,7 +12,7 @@
 #   pub types (struct/enum/trait/alias)         4
 #   free functions                              4
 #   struct fields                              12
-#   trait roster entries (type × trait)        13
+#   trait roster entries (type × trait)        14
 #   auto-trait-complete types                   2
 #
 # per-module pub lines:
@@ -40,7 +40,7 @@ pub fn zlib_scan(&[u8], core::option::Option<usize>, impl enough::Stop) -> core:
 
 ## trait impls (2 types)
 
-ScanError: Clone, Copy, Debug, Display, Eq, Error, PartialEq
+ScanError: Clone, Copy, Debug, Display, Eq, Error, PartialEq, enough::reason::AsStopReason
 ScanOutcome: Clone, Copy, Debug, Eq, Hash, PartialEq
 
 ## auto traits
