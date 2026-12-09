@@ -18,6 +18,7 @@ Pure Rust DEFLATE/zlib/gzip compression and decompression.
 - `src/checksum/` — Adler-32 and CRC-32 (scalar + SIMD)
 - `src/decompress/` — Decompression (bitstream reader, Huffman tables, inflate loop, streaming)
 - `src/compress/` — Compression (bitstream writer, Huffman construction, block flushing, strategies)
+- `src/compress/budget.rs` — Cooperative `TimeBudget` and `how-far` pulse progress adapter
 - `src/fast_bytes.rs` — Safe little-endian byte load and store helpers
 - `src/matchfinder/` — Hash table, hash chain, binary tree matchfinders
 - `src/decompress/mod.rs` — gzip/zlib wrappers integrated into Decompressor
@@ -40,7 +41,7 @@ dated committed runs linked below; unarchived figures are not verified baselines
 - [x] Phase 8: Streaming decompression (StreamDecompressor, InputSource trait, fill/peek/advance API, BufRead/Read impls, 15 tests)
 - [x] Phase 9: Effort-based compression (0-200) with new strategies
   - CompressionLevel::new(effort) with effort 0-200; 0-30 Pareto-ranked,
-    31-200 = Zopfli-style FullOptimal (iterations = effort − 16)
+    31-200 = Zopfli-style FullOptimal (originally iterations = effort − 16; superseded by unified `FullOptimalConfig` in Phase 13)
   - CompressionLevel::libdeflate(level) for byte-identical C parity (0-12)
   - Turbo (effort 1-4): dynamic Huffman + single-entry hash, limited skip updates
   - FastHt (effort 5-9): dynamic Huffman + 2-entry hash, limited skip updates
@@ -73,6 +74,19 @@ dated committed runs linked below; unarchived figures are not verified baselines
   each strip across IDAT chunks and un-filtering row by row, so the decoder must stay
   streaming. Caller-driven, no built-in threads: a threaded helper forced whole-image
   buffering and blocked zenpng's per-strip filter search on its own pool.
+- [x] Phase 13 (0.5.1 prep): Cooperative `TimeBudget` (`src/compress/budget.rs`, native
+  `Instant` + custom `no_std`/WASM clock) and `how-far` `0.1.0` (`alloc`-gated, keeping
+  pure `no_std` at 1 dep `enough`; `std` decode-only has 2 deps `enough` + `how-far`)
+  across whole-buffer encode/decode, parallel gzip, streaming decode, PNG strips, and
+  count-only scan (`AsStopReason` on all error types). Unified exact block-bit scoring
+  (`tree_header_cost_dual`, `block_cost_dual_exact`, seeded 3-strategy
+  `make_huffman_codes_best_with_scratch`), authentic upstream Zopfli RLE smoothing
+  (`optimize_huffman_for_rle_zopfli` bridging sparse zeros), progressive `Turbo` `1..=4`
+  skip-update limits (`3/8/16/48`), dedicated byte-identical `libdeflate(10..=12)` vs
+  multi-trajectory `NearOptimal` (`e23..=30`, `png(19..=30)`), and granular Zopfli-beating
+  `FullOptimalConfig` (`e31..=200`, 3→15→184 iters, dual-scored standard Zopfli trajectory,
+  8-combo auto-type split search, `lz77_optimal_fixed`, Phase-3 single-block + standard-parse
+  layout comparison, Phase-4 `RunsGuard`).
 
 ## Performance (0.4.0)
 

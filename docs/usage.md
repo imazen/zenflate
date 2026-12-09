@@ -18,7 +18,7 @@ CompressionLevel::best()      // effort 30 — near-optimal parsing
 // Fine-grained control (0-200, clamped)
 CompressionLevel::new(12)     // lazy matching, mid-range
 CompressionLevel::new(25)     // near-optimal, fast end
-CompressionLevel::new(46)     // Zopfli-style full-optimal, 30 iterations
+CompressionLevel::new(43)     // Zopfli-style full-optimal, 15 iterations
 
 // Byte-identical C libdeflate compatibility (0-12)
 CompressionLevel::libdeflate(6)
@@ -44,7 +44,7 @@ Effort levels map to seven strategies:
 | 11-17 | Lazy | Hash chains with lazy matching |
 | 18-22 | Lazy2 | Double-lazy matching |
 | 23-30 | Near-optimal | Near-optimal parsing via binary trees |
-| 31-200 | FullOptimal | Zopfli-style iterative optimal parsing (`iterations = effort − 16`); very slow, maximum density |
+| 31-200 | FullOptimal | Zopfli-style iterative optimal parsing (ramps smoothly from 3 iterations at `e31` to 15 at `e43` and 184 at `e200`; `e60..=200` add dual-scored Zopfli trajectory + expanded 32-combo precode/Huffman selection, 8-combo auto-type block splitting, and small-block fixed-Huffman re-optimization) |
 
 Higher effort within a strategy increases search depth and match quality.
 Strategy transitions (e.g. e9→e10, e10→e11) can occasionally produce
@@ -72,8 +72,8 @@ scanlines with long byte runs and literal-heavy residuals.
 | `png(3)` | Runs + hashed repeats of 8+ bytes |
 | `png(4..=9)` | Runs + hashed repeats of 5+ bytes, hash chains of growing depth |
 | `png(10..=18)` | Lazy matching, search depth 16 → 800 |
-| `png(19..=22)` | Near-optimal parsing, search depth 16 → 35 |
-| `png(23..=30)` | `new(23..=30)`'s near-optimal settings |
+| `png(19..=22)` | Multi-trajectory near-optimal parsing with exact block-bit scoring, search depth 16 → 35 |
+| `png(23..=30)` | `new(23..=30)`'s multi-trajectory exact-scored near-optimal settings |
 | `png(31..)` | Same as `new(31..)` (full optimal parsing) |
 
 From `png(3)` through `png(30)` a runs-only guard compares selected blocks
@@ -212,9 +212,17 @@ decompression, and scan methods. All error types (`CompressionError`,
 `enough::AsStopReason` for `finish_phase` / `complete` classification.
 
 For bounded input-byte progress reporting (`Total::Exact(input.len() as u64)`)
-with zero overhead when passing `&NoPulse`, use
-`Compressor::deflate_compress_with_pulse`, `zlib_compress_with_pulse`,
-`gzip_compress_with_pulse`, or `gzip_compress_parallel_with_pulse`.
+with zero overhead when passing `&NoPulse`, use:
 
-Streaming decompression doesn't take a `Stop` parameter — the caller controls
-the loop and can stop between `fill()` calls.
+- Compression: `Compressor::deflate_compress_with_pulse`,
+  `zlib_compress_with_pulse`, `gzip_compress_with_pulse`,
+  `gzip_compress_parallel_with_pulse`.
+- One-shot decompression (`alloc` feature): `Decompressor::deflate_decompress_with_pulse`,
+  `zlib_decompress_with_pulse`, `gzip_decompress_with_pulse` (sets
+  `Total::Estimated` from the effective output limit or gzip ISIZE hint, then
+  revises to `Total::Exact(output_written)` on `Ok`).
+- Streaming decompression (`alloc` feature): `StreamDecompressor::fill_with_pulse`
+  and `png::StripDecoder::fill_with_pulse` (checks cancellation per state-machine
+  step and advances by newly produced output bytes).
+- Count-only scan (`scan` + `alloc` features): `deflate_scan_with_pulse` and
+  `zlib_scan_with_pulse`.

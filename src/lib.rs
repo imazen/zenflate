@@ -79,8 +79,9 @@
 //! [`CompressionLevel::new(n)`][CompressionLevel-new] accepts any effort 0-200
 //! for fine-grained control between presets. Higher effort within a strategy
 //! increases search depth and match quality. Efforts 31-200 engage the
-//! Zopfli-style full-optimal parser (`iterations = effort − 16`) — very slow,
-//! maximum density.
+//! Zopfli-style full-optimal parser — smoothly ramping from 3 iterations
+//! (effort 31) to 15 iterations (effort 43), exact peak scoring from effort 60
+//! up, and 184 iterations at effort 200.
 //!
 //! [`CompressionLevel::libdeflate(n)`][CompressionLevel-libdeflate] (0-12)
 //! produces byte-identical output with C libdeflate.
@@ -103,8 +104,8 @@
 //! Buffer-to-buffer decompression and both checksums are always available,
 //! including `no_std` without `alloc`; the error types implement
 //! [`core::error::Error`] unconditionally. For a minimal, fast-to-compile
-//! decoder use `default-features = false, features = ["std"]` — one
-//! dependency, no proc macros, scalar checksums.
+//! decoder use `default-features = false, features = ["std"]` — two minimal
+//! dependencies (`enough` + `how-far`), no proc macros, scalar checksums.
 
 #![cfg_attr(
     feature = "compress",
@@ -215,11 +216,13 @@ pub use decompress::streaming::{DEFAULT_CAPACITY, InputSource, StreamDecompresso
 pub use decompress::{ChecksumPolicy, DecompressOutcome, Decompressor};
 #[cfg(feature = "scan")]
 pub use decompress::{ScanError, ScanOutcome, deflate_scan, zlib_scan};
+#[cfg(all(feature = "scan", feature = "alloc"))]
+pub use decompress::{deflate_scan_with_pulse, zlib_scan_with_pulse};
 pub use enough::{AsStopReason, Stop, StopReason, Unstoppable};
 #[cfg(feature = "alloc")]
 pub use error::StreamError;
 pub use error::{CompressionError, DecompressionError};
-#[cfg(feature = "compress")]
+#[cfg(feature = "alloc")]
 pub use how_far::{NoPulse, Pulse, StopOnly};
 
 // ---------------------------------------------------------------------------

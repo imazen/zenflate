@@ -9,8 +9,8 @@ use crate::constants::*;
 
 use super::bitstream::{BITBUF_NBITS, OutputBitstream, can_buffer};
 use super::huffman::{
-    make_huffman_code, make_huffman_code_optimal, make_huffman_lengths_optimal,
-    optimize_huffman_for_rle, optimize_huffman_for_rle_zop,
+    canonical_codewords, make_huffman_code, make_huffman_code_optimal,
+    make_huffman_lengths_optimal, optimize_huffman_for_rle, optimize_huffman_for_rle_zopfli,
 };
 use super::katajainen::HuffmanScratch;
 use super::near_optimal::{OPTIMUM_LEN_MASK, OPTIMUM_OFFSET_SHIFT};
@@ -187,19 +187,13 @@ pub(crate) fn block_symbol_cost(
     cost
 }
 
-/// Compute the tree header cost for given code lengths.
-///
-/// This is the cost of encoding the Huffman tree itself in the dynamic block header.
-fn tree_header_cost(lens_litlen: &[u8], lens_offset: &[u8], scratch: &mut HuffmanScratch) -> u32 {
-    tree_header_cost_with_flags(lens_litlen, lens_offset, scratch, true)
-}
-
-fn tree_header_cost_with_flags(
+/// Build `(len, run_length)` pairs and a 5-bit `useful` mask of applicable
+/// `PrecodeFlags` bits for a dynamic block's combined litlen+offset code lengths.
+fn build_tree_runs(
     lens_litlen: &[u8],
     lens_offset: &[u8],
-    scratch: &mut HuffmanScratch,
-    exhaustive: bool,
-) -> u32 {
+    runs: &mut [(u8, usize); DEFLATE_NUM_LITLEN_SYMS as usize + DEFLATE_NUM_OFFSET_SYMS as usize],
+) -> (usize, u8) {
     let mut num_litlen_syms = DEFLATE_NUM_LITLEN_SYMS as usize;
     while num_litlen_syms > 257 && lens_litlen[num_litlen_syms - 1] == 0 {
         num_litlen_syms -= 1;
@@ -212,15 +206,143 @@ fn tree_header_cost_with_flags(
     let total_lens = num_litlen_syms + num_offset_syms;
     let mut combined_lens = [0u8; (DEFLATE_NUM_LITLEN_SYMS + DEFLATE_NUM_OFFSET_SYMS) as usize];
     combined_lens[..num_litlen_syms].copy_from_slice(&lens_litlen[..num_litlen_syms]);
-    combined_lens[num_litlen_syms..num_litlen_syms + num_offset_syms]
-        .copy_from_slice(&lens_offset[..num_offset_syms]);
+    combined_lens[num_litlen_syms..total_lens].copy_from_slice(&lens_offset[..num_offset_syms]);
 
     let lens = &combined_lens[..total_lens];
-    if exhaustive {
-        compute_precode_items_best(lens, scratch).cost
-    } else {
-        compute_precode_cost(lens, PrecodeFlags::DEFAULT, scratch)
+    let mut num_runs = 0usize;
+    let mut useful = 0u8;
+    let mut run_start = 0usize;
+    while run_start < lens.len() {
+        let len = lens[run_start];
+        let mut run_end = run_start + 1;
+        while run_end < lens.len() && lens[run_end] == len {
+            run_end += 1;
+        }
+        let run = run_end - run_start;
+        runs[num_runs] = (len, run);
+        num_runs += 1;
+        if len == 0 {
+            useful |= u8::from(run >= 3) << 1;
+            useful |= u8::from(run >= 11) << 2;
+        } else {
+            useful |= u8::from(run >= 4);
+            useful |= u8::from(run == 7) << 3;
+            useful |= u8::from(run == 8) << 4;
+        }
+        run_start = run_end;
     }
+    (num_runs, useful)
+}
+
+/// Exact dynamic-block tree header cost in bits for both the standard Zopfli
+/// 8-combo precode search (`bits < 8`: `use_16`/`use_17`/`use_18`) and the full
+/// 32-combo extended precode search.
+///
+/// Returns `(standard_cost, enhanced_cost)`.
+pub(crate) fn tree_header_cost_dual(
+    lens_litlen: &[u8],
+    lens_offset: &[u8],
+    scratch: &mut HuffmanScratch,
+) -> (u32, u32) {
+    let mut runs =
+        [(0u8, 0usize); DEFLATE_NUM_LITLEN_SYMS as usize + DEFLATE_NUM_OFFSET_SYMS as usize];
+    let (num_runs, useful) = build_tree_runs(lens_litlen, lens_offset, &mut runs);
+    let runs = &runs[..num_runs];
+
+    let mut std_best = u32::MAX;
+    let mut best_cost = u32::MAX;
+    for bits in 0..32u8 {
+        if bits & !useful != 0 {
+            continue;
+        }
+        let flags = PrecodeFlags::from_bits(bits);
+        if !flags.is_valid() {
+            continue;
+        }
+        let cost = compute_precode_cost_runs(runs, flags, scratch);
+        if bits < 8 && cost < std_best {
+            std_best = cost;
+        }
+        if cost < best_cost {
+            best_cost = cost;
+        }
+    }
+    (std_best, best_cost)
+}
+
+/// Exact dynamic-block tree header cost in bits using the standard Zopfli
+/// 8-combo `(use_16, use_17, use_18)` precode search (`bits < 8`).
+fn tree_header_cost_std(
+    lens_litlen: &[u8],
+    lens_offset: &[u8],
+    scratch: &mut HuffmanScratch,
+) -> u32 {
+    let mut runs =
+        [(0u8, 0usize); DEFLATE_NUM_LITLEN_SYMS as usize + DEFLATE_NUM_OFFSET_SYMS as usize];
+    let (num_runs, useful) = build_tree_runs(lens_litlen, lens_offset, &mut runs);
+    let runs = &runs[..num_runs];
+
+    let mut std_best = u32::MAX;
+    for bits in 0..8u8 {
+        if bits & !useful != 0 {
+            continue;
+        }
+        let cost = compute_precode_cost_runs(runs, PrecodeFlags::from_bits(bits), scratch);
+        if cost < std_best {
+            std_best = cost;
+        }
+    }
+    std_best
+}
+
+/// Exact dynamic-block tree header cost in bits (HLIT/HDIST/HCLEN + precode
+/// lengths + RLE-encoded litlen/offset code lengths), without building precode
+/// items or codewords.
+///
+/// When `best_precode` is true, searches all applicable `PrecodeFlags`
+/// combinations using `compute_precode_cost_runs`, yielding the exact same
+/// header bit count as `compute_precode_items_best`.
+pub(crate) fn tree_header_cost_exact(
+    lens_litlen: &[u8],
+    lens_offset: &[u8],
+    best_precode: bool,
+    scratch: &mut HuffmanScratch,
+) -> u32 {
+    if best_precode {
+        return tree_header_cost_dual(lens_litlen, lens_offset, scratch).1;
+    }
+    let mut runs =
+        [(0u8, 0usize); DEFLATE_NUM_LITLEN_SYMS as usize + DEFLATE_NUM_OFFSET_SYMS as usize];
+    let (num_runs, _) = build_tree_runs(lens_litlen, lens_offset, &mut runs);
+    compute_precode_cost_runs(&runs[..num_runs], PrecodeFlags::DEFAULT, scratch)
+}
+
+/// Exact total bit cost of a dynamic Huffman block (3-bit block header +
+/// tree header + encoded symbols/extra bits).
+pub(crate) fn exact_dynamic_block_bits(
+    orig_freqs: &DeflateFreqs,
+    lens_litlen: &[u8],
+    lens_offset: &[u8],
+    best_precode: bool,
+    scratch: &mut HuffmanScratch,
+) -> u32 {
+    3 + block_symbol_cost(orig_freqs, lens_litlen, lens_offset)
+        + tree_header_cost_exact(lens_litlen, lens_offset, best_precode, scratch)
+}
+
+/// Exact total bit cost of uncompressed (stored) block(s) for `block_length`
+/// bytes starting at bit alignment `bit_offset` (0..=7).
+pub(crate) fn uncompressed_block_bits(block_length: usize, bit_offset: u32) -> u32 {
+    let align_bits = (8 - ((bit_offset + 3) & 7)) & 7;
+    let num_full_blocks = block_length.saturating_sub(1) / 0xFFFF;
+    3 + align_bits + 32 + (40 * num_full_blocks as u32) + (8 * block_length as u32)
+}
+
+/// Compute the tree header cost for given code lengths.
+///
+/// This is the cost of encoding the Huffman tree itself in the dynamic block header.
+fn tree_header_cost(lens_litlen: &[u8], lens_offset: &[u8], scratch: &mut HuffmanScratch) -> u32 {
+    tree_header_cost_exact(lens_litlen, lens_offset, true, scratch)
 }
 
 /// Write a dynamic-Huffman block header for `codes`, everything after the
@@ -326,127 +448,168 @@ pub(crate) fn dynamic_header_bits(codes: &DeflateCodes) -> u32 {
     bits
 }
 
+/// Check whether `codes` covers every nonzero symbol in `orig_freqs`.
+fn codes_cover_freqs(orig_freqs: &DeflateFreqs, codes: &DeflateCodes) -> bool {
+    if codes.lens_litlen[DEFLATE_END_OF_BLOCK as usize] == 0 {
+        return false;
+    }
+    for (&f, &l) in orig_freqs.litlen.iter().zip(codes.lens_litlen.iter()) {
+        if f > 0 && l == 0 {
+            return false;
+        }
+    }
+    for (&f, &l) in orig_freqs.offset[..30]
+        .iter()
+        .zip(codes.lens_offset[..30].iter())
+    {
+        if f > 0 && l == 0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Build litlen and offset Huffman codes using multi-strategy optimization.
 ///
-/// Tries three frequency smoothing strategies:
-/// - Strategy A: `optimize_huffman_for_rle()` (Brotli-inspired)
-/// - Strategy B: `optimize_huffman_for_rle_zop()` (Zopfli-style)
-/// - Strategy C: Raw frequencies (no smoothing)
+/// Tries three frequency smoothing strategies at `max_bits = 15`:
+/// - Raw frequencies (no smoothing)
+/// - `optimize_huffman_for_rle()` (Brotli-inspired)
+/// - `optimize_huffman_for_rle_zop()` (Zopfli-style)
 ///
-/// For each strategy, builds codes and computes total cost (data + header)
-/// against the ORIGINAL frequencies. Picks the cheapest strategy.
-/// Then tries reduced max_bits (8..14) to see if shorter codes help.
+/// Scores every candidate with exact precode search (`exact_dynamic_block_bits`),
+/// seeds from `codes` if it already holds a valid table for `orig_freqs` (so it
+/// never worsens an existing table), then sweeps reduced `max_bits` (`14..=9`)
+/// on the winning smoothing table with early monotonicity exit.
+#[allow(dead_code)]
 pub(crate) fn make_huffman_codes_best(orig_freqs: &DeflateFreqs, codes: &mut DeflateCodes) {
     let mut scratch = HuffmanScratch::new();
-    let mut best_cost = u32::MAX;
-    let mut best_codes = DeflateCodes::default();
+    make_huffman_codes_best_with_scratch(orig_freqs, codes, &mut scratch);
+}
 
-    // Helper: build codes from (possibly smoothed) freqs with given max_bits,
-    // but measure cost against orig_freqs.
+/// Like [`make_huffman_codes_best`], reusing caller-owned `HuffmanScratch`.
+pub(crate) fn make_huffman_codes_best_with_scratch(
+    orig_freqs: &DeflateFreqs,
+    codes: &mut DeflateCodes,
+    scratch: &mut HuffmanScratch,
+) {
+    let seeded = codes_cover_freqs(orig_freqs, codes);
+    let mut best_cost = if seeded {
+        exact_dynamic_block_bits(
+            orig_freqs,
+            &codes.lens_litlen,
+            &codes.lens_offset,
+            true,
+            scratch,
+        )
+    } else {
+        u32::MAX
+    };
+    let mut best_ll_lens = codes.lens_litlen;
+    let mut best_off_lens = codes.lens_offset;
+    let mut best_changed = false;
+
     let mut try_strategy = |scratch: &mut HuffmanScratch,
                             litlen_freqs: &[u32],
                             offset_freqs: &[u32],
                             max_litlen_bits: u32,
-                            max_offset_bits: u32| {
-        let mut trial = DeflateCodes::default();
-        make_huffman_code_optimal(
+                            max_offset_bits: u32|
+     -> u32 {
+        let mut ll_lens = [0u8; DEFLATE_NUM_LITLEN_SYMS as usize];
+        make_huffman_lengths_optimal(
             DEFLATE_NUM_LITLEN_SYMS as usize,
             max_litlen_bits,
             litlen_freqs,
-            &mut trial.lens_litlen,
-            &mut trial.codewords_litlen,
+            &mut ll_lens,
             scratch,
         );
-        make_huffman_code_optimal(
+        let mut off_lens = [0u8; DEFLATE_NUM_OFFSET_SYMS as usize];
+        make_huffman_lengths_optimal(
             DEFLATE_NUM_OFFSET_SYMS as usize,
             max_offset_bits,
             offset_freqs,
-            &mut trial.lens_offset,
-            &mut trial.codewords_offset,
+            &mut off_lens,
             scratch,
         );
 
-        let data_cost = block_symbol_cost(orig_freqs, &trial.lens_litlen, &trial.lens_offset);
-        let header_cost = tree_header_cost(&trial.lens_litlen, &trial.lens_offset, scratch);
-        let total_cost = data_cost + header_cost;
-
+        let total_cost = exact_dynamic_block_bits(orig_freqs, &ll_lens, &off_lens, true, scratch);
         if total_cost < best_cost {
             best_cost = total_cost;
-            best_codes = trial;
+            best_ll_lens = ll_lens;
+            best_off_lens = off_lens;
+            best_changed = true;
         }
+        total_cost
     };
 
     // Strategy C: raw frequencies, max_bits=15
-    try_strategy(
-        &mut scratch,
+    let cost_c = try_strategy(
+        scratch,
         &orig_freqs.litlen,
         &orig_freqs.offset,
         DEFLATE_MAX_LITLEN_CODEWORD_LEN,
         DEFLATE_MAX_OFFSET_CODEWORD_LEN,
     );
 
-    // Strategy A: optimize_huffman_for_rle (Brotli-inspired)
-    {
-        let mut litlen = orig_freqs.litlen;
-        let mut offset = orig_freqs.offset;
-        optimize_huffman_for_rle(&mut litlen);
-        optimize_huffman_for_rle(&mut offset);
-        try_strategy(
-            &mut scratch,
-            &litlen,
-            &offset,
-            DEFLATE_MAX_LITLEN_CODEWORD_LEN,
-            DEFLATE_MAX_OFFSET_CODEWORD_LEN,
-        );
-    }
+    // Strategy A: optimize_huffman_for_rle (Brotli-inspired), max_bits=15
+    let mut litlen_a = orig_freqs.litlen;
+    let mut offset_a = orig_freqs.offset;
+    optimize_huffman_for_rle(&mut litlen_a);
+    optimize_huffman_for_rle(&mut offset_a);
+    let cost_a = try_strategy(
+        scratch,
+        &litlen_a,
+        &offset_a,
+        DEFLATE_MAX_LITLEN_CODEWORD_LEN,
+        DEFLATE_MAX_OFFSET_CODEWORD_LEN,
+    );
 
-    // Strategy B: optimize_huffman_for_rle_zop (Zopfli-style)
-    {
-        let mut litlen = orig_freqs.litlen;
-        let mut offset = orig_freqs.offset;
-        optimize_huffman_for_rle_zop(&mut litlen);
-        optimize_huffman_for_rle_zop(&mut offset);
-        try_strategy(
-            &mut scratch,
-            &litlen,
-            &offset,
-            DEFLATE_MAX_LITLEN_CODEWORD_LEN,
-            DEFLATE_MAX_OFFSET_CODEWORD_LEN,
-        );
-    }
+    // Strategy B: optimize_huffman_for_rle_zopfli (Zopfli), max_bits=15
+    let mut litlen_b = orig_freqs.litlen;
+    let mut offset_b = orig_freqs.offset;
+    optimize_huffman_for_rle_zopfli(&mut litlen_b);
+    optimize_huffman_for_rle_zopfli(&mut offset_b);
+    let cost_b = try_strategy(
+        scratch,
+        &litlen_b,
+        &offset_b,
+        DEFLATE_MAX_LITLEN_CODEWORD_LEN,
+        DEFLATE_MAX_OFFSET_CODEWORD_LEN,
+    );
 
-    // For the winning strategy's frequencies, try reduced max_bits
-    // (shorter trees can sometimes yield smaller total cost).
-    // Minimum max_bits for N used symbols is ceil(log2(N)), but we need at
-    // least 9 bits for 288 litlen symbols and 5 bits for 30 offset symbols.
-    // We start at 14 (one below the default 15) and go down to 9.
-    for max_bits in (9..DEFLATE_MAX_LITLEN_CODEWORD_LEN).rev() {
-        // Raw frequencies with reduced max_bits
-        try_strategy(
-            &mut scratch,
-            &orig_freqs.litlen,
-            &orig_freqs.offset,
-            max_bits,
-            DEFLATE_MAX_OFFSET_CODEWORD_LEN,
-        );
-
-        // RLE with reduced max_bits
-        {
-            let mut litlen = orig_freqs.litlen;
-            let mut offset = orig_freqs.offset;
-            optimize_huffman_for_rle(&mut litlen);
-            optimize_huffman_for_rle(&mut offset);
-            try_strategy(
-                &mut scratch,
-                &litlen,
-                &offset,
-                max_bits,
-                DEFLATE_MAX_OFFSET_CODEWORD_LEN,
-            );
+    // Sweep reduced max_bits (14..=9) across all three smoothing strategies
+    // (runs once per flushed block), stopping a strategy's sweep only if its
+    // cost rises by more than 16 bits.
+    for (sweep_ll, sweep_off, init_cost) in [
+        (&orig_freqs.litlen[..], &orig_freqs.offset[..], cost_c),
+        (&litlen_a[..], &offset_a[..], cost_a),
+        (&litlen_b[..], &offset_b[..], cost_b),
+    ] {
+        let mut prev_cost = init_cost;
+        for max_bits in (9..DEFLATE_MAX_LITLEN_CODEWORD_LEN).rev() {
+            let cost = try_strategy(scratch, sweep_ll, sweep_off, max_bits, max_bits);
+            if cost > prev_cost + 16 {
+                break;
+            }
+            prev_cost = cost;
         }
     }
 
-    *codes = best_codes;
+    if best_changed {
+        codes.lens_litlen = best_ll_lens;
+        codes.lens_offset = best_off_lens;
+        canonical_codewords(
+            DEFLATE_NUM_LITLEN_SYMS as usize,
+            &codes.lens_litlen,
+            &mut codes.codewords_litlen,
+            DEFLATE_MAX_LITLEN_CODEWORD_LEN,
+        );
+        canonical_codewords(
+            DEFLATE_NUM_OFFSET_SYMS as usize,
+            &codes.lens_offset,
+            &mut codes.codewords_offset,
+            DEFLATE_MAX_OFFSET_CODEWORD_LEN,
+        );
+    }
 }
 
 /// Lightweight block cost estimate for block splitting and non-peak parse comparison.
@@ -480,8 +643,8 @@ pub(crate) fn block_cost_simple(orig_freqs: &DeflateFreqs, scratch: &mut Huffman
 /// Estimate the better dynamic tree for a peak-effort split probe.
 pub(crate) fn block_cost_split(orig_freqs: &DeflateFreqs, scratch: &mut HuffmanScratch) -> u32 {
     let mut smoothed = orig_freqs.clone();
-    optimize_huffman_for_rle_zop(&mut smoothed.litlen);
-    optimize_huffman_for_rle_zop(&mut smoothed.offset);
+    optimize_huffman_for_rle_zopfli(&mut smoothed.litlen);
+    optimize_huffman_for_rle_zopfli(&mut smoothed.offset);
     let mut codes = DeflateCodes::default();
     let mut best = u32::MAX;
     for freqs in [orig_freqs, &smoothed] {
@@ -504,12 +667,7 @@ pub(crate) fn block_cost_split(orig_freqs: &DeflateFreqs, scratch: &mut HuffmanS
         if 3 + data_cost + 26 < best {
             best = best.min(
                 3 + data_cost
-                    + tree_header_cost_with_flags(
-                        &codes.lens_litlen,
-                        &codes.lens_offset,
-                        scratch,
-                        false,
-                    ),
+                    + tree_header_cost_std(&codes.lens_litlen, &codes.lens_offset, scratch),
             );
         }
     }
@@ -520,15 +678,27 @@ pub(crate) fn block_cost_split(orig_freqs: &DeflateFreqs, scratch: &mut HuffmanS
 /// using the same multi-strategy optimization as `make_huffman_codes_best`.
 ///
 /// Tries raw frequencies, Brotli-inspired RLE, and Zopfli-style RLE at max_bits=15,
-/// then sweeps max_bits 14..9 for each. Returns the minimum total cost in bits,
-/// plus 3 bits for the block header (bfinal + btype).
+/// then sweeps max_bits 14..9 for the winning smoothing strategy. Returns the
+/// minimum total cost in bits, plus 3 bits for the block header (bfinal + btype).
+#[allow(dead_code)]
 pub(crate) fn block_cost_best(orig_freqs: &DeflateFreqs, scratch: &mut HuffmanScratch) -> u32 {
-    let try_strategy = |scratch: &mut HuffmanScratch,
-                        litlen_freqs: &[u32],
-                        offset_freqs: &[u32],
-                        max_litlen_bits: u32,
-                        max_offset_bits: u32|
-     -> u32 {
+    block_cost_best_exact(orig_freqs, scratch)
+}
+
+/// Exact dual dynamic block cost in bits (including 3-bit block header):
+/// - `.0` (`standard_dyn_bits`): Zopfli-equivalent 8-combo precode over Raw@15 and Zopfli-RLE@15
+/// - `.1` (`enhanced_dyn_bits`): full 32-combo precode over Raw@15, Brotli-RLE@15,
+///   Zopfli-RLE@15, plus a `max_bits` `14..=9` sweep on the winning strategy.
+pub(crate) fn block_cost_dual_exact(
+    orig_freqs: &DeflateFreqs,
+    scratch: &mut HuffmanScratch,
+) -> (u32, u32) {
+    let try_strategy_dual = |scratch: &mut HuffmanScratch,
+                             litlen_freqs: &[u32],
+                             offset_freqs: &[u32],
+                             max_litlen_bits: u32,
+                             max_offset_bits: u32|
+     -> (u32, u32) {
         let mut ll_lens = [0u8; DEFLATE_NUM_LITLEN_SYMS as usize];
         make_huffman_lengths_optimal(
             DEFLATE_NUM_LITLEN_SYMS as usize,
@@ -547,12 +717,12 @@ pub(crate) fn block_cost_best(orig_freqs: &DeflateFreqs, scratch: &mut HuffmanSc
         );
 
         let data_cost = block_symbol_cost(orig_freqs, &ll_lens, &off_lens);
-        let header_cost = tree_header_cost(&ll_lens, &off_lens, scratch);
-        data_cost + header_cost
+        let (std_hdr, enh_hdr) = tree_header_cost_dual(&ll_lens, &off_lens, scratch);
+        (data_cost + std_hdr, data_cost + enh_hdr)
     };
 
     // Strategy C: raw frequencies at max_bits=15
-    let cost_c = try_strategy(
+    let (std_c, enh_c) = try_strategy_dual(
         scratch,
         &orig_freqs.litlen,
         &orig_freqs.offset,
@@ -565,7 +735,7 @@ pub(crate) fn block_cost_best(orig_freqs: &DeflateFreqs, scratch: &mut HuffmanSc
     let mut offset_a = orig_freqs.offset;
     optimize_huffman_for_rle(&mut litlen_a);
     optimize_huffman_for_rle(&mut offset_a);
-    let cost_a = try_strategy(
+    let (_, enh_a) = try_strategy_dual(
         scratch,
         &litlen_a,
         &offset_a,
@@ -573,12 +743,12 @@ pub(crate) fn block_cost_best(orig_freqs: &DeflateFreqs, scratch: &mut HuffmanSc
         DEFLATE_MAX_OFFSET_CODEWORD_LEN,
     );
 
-    // Strategy B: Zopfli-style RLE at max_bits=15
+    // Strategy B: Zopfli RLE at max_bits=15
     let mut litlen_b = orig_freqs.litlen;
     let mut offset_b = orig_freqs.offset;
-    optimize_huffman_for_rle_zop(&mut litlen_b);
-    optimize_huffman_for_rle_zop(&mut offset_b);
-    let cost_b = try_strategy(
+    optimize_huffman_for_rle_zopfli(&mut litlen_b);
+    optimize_huffman_for_rle_zopfli(&mut offset_b);
+    let (std_b, enh_b) = try_strategy_dual(
         scratch,
         &litlen_b,
         &offset_b,
@@ -586,29 +756,24 @@ pub(crate) fn block_cost_best(orig_freqs: &DeflateFreqs, scratch: &mut HuffmanSc
         DEFLATE_MAX_OFFSET_CODEWORD_LEN,
     );
 
-    let mut best_cost = cost_c.min(cost_a).min(cost_b);
+    let std_best = std_c.min(std_b);
+    let mut best_enh = enh_c.min(enh_a).min(enh_b);
 
     // Max-bits sweep: only sweep the best strategy's RLE'd counts.
     // This avoids O(strategies × bits) work; instead O(bits) with early exit.
-    let (sweep_ll, sweep_off) = if best_cost == cost_a {
+    let (sweep_ll, sweep_off) = if best_enh == enh_a {
         (&litlen_a[..], &offset_a[..])
-    } else if best_cost == cost_b {
+    } else if best_enh == enh_b {
         (&litlen_b[..], &offset_b[..])
     } else {
         (&orig_freqs.litlen[..], &orig_freqs.offset[..])
     };
 
-    let mut prev_cost = best_cost;
+    let mut prev_cost = best_enh;
     for max_bits in (9..DEFLATE_MAX_LITLEN_CODEWORD_LEN).rev() {
-        let cost = try_strategy(
-            scratch,
-            sweep_ll,
-            sweep_off,
-            max_bits,
-            DEFLATE_MAX_OFFSET_CODEWORD_LEN,
-        );
-        if cost < best_cost {
-            best_cost = cost;
+        let (_, cost) = try_strategy_dual(scratch, sweep_ll, sweep_off, max_bits, max_bits);
+        if cost < best_enh {
+            best_enh = cost;
         }
         if cost > prev_cost {
             break; // monotonicity failure — further reducing max_bits won't help
@@ -616,7 +781,16 @@ pub(crate) fn block_cost_best(orig_freqs: &DeflateFreqs, scratch: &mut HuffmanSc
         prev_cost = cost;
     }
 
-    3 + best_cost
+    (3 + std_best, 3 + best_enh)
+}
+
+/// Exact multi-strategy dynamic block cost in bits (including 3-bit block header),
+/// scoring each candidate with `tree_header_cost_exact(..., true, scratch)`.
+pub(crate) fn block_cost_best_exact(
+    orig_freqs: &DeflateFreqs,
+    scratch: &mut HuffmanScratch,
+) -> u32 {
+    block_cost_dual_exact(orig_freqs, scratch).1
 }
 
 /// Flags controlling which RLE codes are used in precode encoding.
@@ -798,6 +972,7 @@ pub(crate) fn compute_precode_items_flagged(
 ///
 /// Returns the total header bits for a dynamic block's code length section:
 /// 14 fixed header bits + 3*hclen + precode symbol costs + extra bits.
+#[allow(dead_code)]
 fn compute_precode_cost(lens: &[u8], flags: PrecodeFlags, scratch: &mut HuffmanScratch) -> u32 {
     let mut precode_freqs = [0u32; DEFLATE_NUM_PRECODE_SYMS as usize];
     let mut precode_items = [0u32; (DEFLATE_NUM_LITLEN_SYMS + DEFLATE_NUM_OFFSET_SYMS) as usize];
@@ -915,6 +1090,7 @@ pub(crate) struct BestPrecodeResult {
     pub precode_lens: [u8; DEFLATE_NUM_PRECODE_SYMS as usize],
     pub precode_codewords: [u32; DEFLATE_NUM_PRECODE_SYMS as usize],
     pub num_explicit_lens: usize,
+    #[allow(dead_code)]
     pub cost: u32,
 }
 

@@ -2,13 +2,36 @@
 
 ## [Unreleased]
 
+### Added
+
+- Add cooperative `TimeBudget` (`Compressor::with_time_budget`,
+  `set_time_budget`, `time_budget_expired`, and `png::StripCompressor`
+  equivalents) with native `Instant` and custom `no_std`/WASM monotonic clock
+  support. On expiry, compression finalizes the best complete stream built so
+  far within documented compress bounds and wrapper checksums.
+- Integrate `how-far` (`0.1.0`, gated on `alloc` so pure `no_std` builds keep a
+  single dependency `enough`): add `*_with_pulse` bounded progress methods on
+  `Compressor` (raw DEFLATE, zlib, gzip, parallel gzip), `Decompressor`,
+  `StreamDecompressor::fill_with_pulse`, `png::StripDecoder::fill_with_pulse`,
+  and count-only `deflate_scan_with_pulse` / `zlib_scan_with_pulse`.
+- Implement `enough::AsStopReason` on `CompressionError`, `DecompressionError`,
+  `StreamError`, and `ScanError`.
+
 ### Changed
 
 - Reduce full-optimal encode time in the match-cost loop and Huffman header
   search while preserving parse costs and tie order.
-- At maximum effort, compare fixed, stored, and dynamic blocks during the
-  split search. Check more block layouts after parsing and try a final cost
-  model fitted to the best parse's symbol counts.
+- Make `Turbo` efforts `1..=4` progressive via distinct skip-update limits
+  (`3/8/16/48`) instead of producing identical output across `e1..=4`.
+- Separate byte-identical `CompressionLevel::libdeflate(10..=12)` from native
+  `NearOptimal` (`e23..=30` and `png(19..=30)`), adding multi-trajectory DP
+  refinement scored by exact dynamic/static/stored block bits.
+- Upgrade `FullOptimal` (`e31..=200` and `png(31..=200)`) with a unified smooth
+  iteration ramp (`3` at `e31` → `15` at `e43` → `184` at `e200`), authentic
+  upstream Zopfli RLE histogram smoothing across sparse zero counts, a
+  dual-scored standard Zopfli search trajectory paired with expanded 32-combo
+  precode/multi-strategy Huffman selection, 8-combo auto-type block splitting,
+  small-block fixed-Huffman DP re-optimization, and a runs-only guard.
 
 ### QUEUED BREAKING CHANGES
 

@@ -8,6 +8,8 @@ mod scan;
 pub mod streaming;
 #[cfg(feature = "scan")]
 pub use scan::{ScanError, ScanOutcome, deflate_scan, zlib_scan};
+#[cfg(all(feature = "scan", feature = "alloc"))]
+pub use scan::{deflate_scan_with_pulse, zlib_scan_with_pulse};
 
 use crate::checksum;
 use crate::constants::DEFLATE_MAX_MATCH_LEN;
@@ -439,6 +441,14 @@ impl Decompressor {
         self.checksum_matched
     }
 
+    #[inline]
+    fn effective_out_limit(&self, output_len: usize) -> usize {
+        match self.max_output_size {
+            Some(max) if max < output_len => max,
+            _ => output_len,
+        }
+    }
+
     /// Decompress raw DEFLATE data.
     ///
     /// DEFLATE is self-terminating, so the input slice may extend past the
@@ -459,10 +469,40 @@ impl Decompressor {
         output: &mut [u8],
         stop: impl enough::Stop,
     ) -> Result<DecompressOutcome, DecompressionError> {
-        self.checksum_matched = None;
         let stop = (&stop as &dyn enough::Stop).live();
+        self.deflate_decompress_inner(input, output, DecodeControl::from_stop(stop))
+    }
+
+    /// Decompress raw DEFLATE data while reporting output-byte progress and
+    /// checking cancellation through a [`how_far::Pulse`].
+    ///
+    /// Before decoding starts, sets an estimated total from the effective
+    /// output limit (`min(output.len(), max_output_size)`), advances by decoded
+    /// output bytes at block boundaries and every 16 KiB in the tail loop, and
+    /// revises the total to [`how_far::Total::Exact`] on `Ok`.
+    #[cfg(feature = "alloc")]
+    pub fn deflate_decompress_with_pulse(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<DecompressOutcome, DecompressionError> {
+        let ctl = DecodeControl::from_pulse(pulse);
+        ctl.set_estimated_total(self.effective_out_limit(output.len()));
+        let outcome = self.deflate_decompress_inner(input, output, ctl)?;
+        ctl.set_exact_total(outcome.output_written);
+        Ok(outcome)
+    }
+
+    fn deflate_decompress_inner(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        ctl: DecodeControl<'_>,
+    ) -> Result<DecompressOutcome, DecompressionError> {
+        self.checksum_matched = None;
         let (input_consumed, output_written) =
-            self.deflate_decompress_dispatch(input, output, stop)?;
+            self.deflate_decompress_dispatch(input, output, ctl)?;
         Ok(DecompressOutcome {
             input_consumed,
             output_written,
@@ -482,6 +522,33 @@ impl Decompressor {
         input: &[u8],
         output: &mut [u8],
         stop: impl enough::Stop,
+    ) -> Result<DecompressOutcome, DecompressionError> {
+        let stop = (&stop as &dyn enough::Stop).live();
+        self.zlib_decompress_inner(input, output, DecodeControl::from_stop(stop))
+    }
+
+    /// Decompress zlib-wrapped data while reporting output-byte progress and
+    /// checking cancellation through a [`how_far::Pulse`].
+    ///
+    /// See [`deflate_decompress_with_pulse`](Self::deflate_decompress_with_pulse).
+    #[cfg(feature = "alloc")]
+    pub fn zlib_decompress_with_pulse(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<DecompressOutcome, DecompressionError> {
+        let ctl = DecodeControl::from_pulse(pulse);
+        let outcome = self.zlib_decompress_inner(input, output, ctl)?;
+        ctl.set_exact_total(outcome.output_written);
+        Ok(outcome)
+    }
+
+    fn zlib_decompress_inner(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        ctl: DecodeControl<'_>,
     ) -> Result<DecompressOutcome, DecompressionError> {
         self.checksum_matched = None;
         let hdr_err = DecompressionError::InvalidHeader;
@@ -505,10 +572,10 @@ impl Decompressor {
             return Err(hdr_err);
         }
 
+        ctl.set_estimated_total(self.effective_out_limit(output.len()));
         let deflate_data = &input[2..input.len() - ZLIB_FOOTER_SIZE];
-        let stop = (&stop as &dyn enough::Stop).live();
         let (deflate_consumed, output_written) =
-            self.deflate_decompress_dispatch(deflate_data, output, stop)?;
+            self.deflate_decompress_dispatch(deflate_data, output, ctl)?;
 
         // Verify Adler-32 (big-endian, after DEFLATE data)
         let footer_start = 2 + deflate_consumed;
@@ -547,6 +614,35 @@ impl Decompressor {
         input: &[u8],
         output: &mut [u8],
         stop: impl enough::Stop,
+    ) -> Result<DecompressOutcome, DecompressionError> {
+        let stop = (&stop as &dyn enough::Stop).live();
+        self.gzip_decompress_inner(input, output, DecodeControl::from_stop(stop))
+    }
+
+    /// Decompress gzip-wrapped data while reporting output-byte progress and
+    /// checking cancellation through a [`how_far::Pulse`].
+    ///
+    /// Uses the gzip trailer's ISIZE hint (capped by the effective output
+    /// limit) as the initial [`how_far::Total::Estimated`] total, then revises
+    /// to [`how_far::Total::Exact`] on `Ok`.
+    #[cfg(feature = "alloc")]
+    pub fn gzip_decompress_with_pulse(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<DecompressOutcome, DecompressionError> {
+        let ctl = DecodeControl::from_pulse(pulse);
+        let outcome = self.gzip_decompress_inner(input, output, ctl)?;
+        ctl.set_exact_total(outcome.output_written);
+        Ok(outcome)
+    }
+
+    fn gzip_decompress_inner(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        ctl: DecodeControl<'_>,
     ) -> Result<DecompressOutcome, DecompressionError> {
         self.checksum_matched = None;
         let hdr_err = DecompressionError::InvalidHeader;
@@ -627,9 +723,21 @@ impl Decompressor {
         if pos > deflate_end {
             return Err(hdr_err);
         }
-        let stop = (&stop as &dyn enough::Stop).live();
+        let out_limit = self.effective_out_limit(output.len());
+        let trailer_isize = u32::from_le_bytes([
+            input[deflate_end + 4],
+            input[deflate_end + 5],
+            input[deflate_end + 6],
+            input[deflate_end + 7],
+        ]) as usize;
+        let est = if trailer_isize == 0 && deflate_end - pos > 16 {
+            out_limit
+        } else {
+            trailer_isize.min(out_limit)
+        };
+        ctl.set_estimated_total(est);
         let (deflate_consumed, output_written) =
-            self.deflate_decompress_dispatch(&input[pos..deflate_end], output, stop)?;
+            self.deflate_decompress_dispatch(&input[pos..deflate_end], output, ctl)?;
 
         let footer_start = pos + deflate_consumed;
 
@@ -1452,6 +1560,98 @@ fn build_decode_table_inner<const ADD_DOUBLES: bool, const ADD_LENGTHS: bool>(
 }
 
 // ---------------------------------------------------------------------------
+// Cooperative cancellation and optional progress reporting for decoding
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct DecodeReport<'a> {
+    #[cfg(feature = "alloc")]
+    pulse: Option<&'a dyn how_far::Pulse>,
+    #[cfg(not(feature = "alloc"))]
+    _marker: core::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> DecodeReport<'a> {
+    #[inline(always)]
+    const fn none() -> Self {
+        Self {
+            #[cfg(feature = "alloc")]
+            pulse: None,
+            #[cfg(not(feature = "alloc"))]
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    fn report_up_to(self, out_pos: usize, reported_out: &mut usize) {
+        #[cfg(feature = "alloc")]
+        if let Some(p) = self.pulse {
+            let delta = out_pos.saturating_sub(*reported_out);
+            if delta > 0 {
+                p.advance(delta as u64);
+                *reported_out = out_pos;
+            }
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            let _ = (out_pos, reported_out);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DecodeControl<'a> {
+    stop: Option<&'a dyn enough::Stop>,
+    report: DecodeReport<'a>,
+}
+
+impl<'a> DecodeControl<'a> {
+    #[inline(always)]
+    const fn from_stop(stop: Option<&'a dyn enough::Stop>) -> Self {
+        Self {
+            stop,
+            report: DecodeReport::none(),
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    fn from_pulse(pulse: &'a dyn how_far::Pulse) -> Self {
+        let stop = if pulse.may_stop() {
+            Some(pulse as &dyn enough::Stop)
+        } else {
+            None
+        };
+        let report = DecodeReport {
+            pulse: if how_far::Report::may_report(pulse) {
+                Some(pulse)
+            } else {
+                None
+            },
+        };
+        Self { stop, report }
+    }
+
+    #[inline(always)]
+    fn set_estimated_total(self, est: usize) {
+        #[cfg(feature = "alloc")]
+        if let Some(p) = self.report.pulse {
+            let _ = p.set_total(how_far::Total::Estimated(est as u64));
+        }
+        #[cfg(not(feature = "alloc"))]
+        let _ = est;
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    fn set_exact_total(self, exact: usize) {
+        if let Some(p) = self.report.pulse {
+            let _ = p.set_total(how_far::Total::Exact(exact as u64));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Core DEFLATE decompression (generic loop only — no fastloop yet)
 // ---------------------------------------------------------------------------
 
@@ -1461,20 +1661,20 @@ impl Decompressor {
         &mut self,
         input: &[u8],
         output: &mut [u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: DecodeControl<'_>,
     ) -> Result<(usize, usize), DecompressionError> {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if input.len() >= ONESHOT_COPY_16_MIN_INPUT {
-            return self.deflate_decompress_core_copy_16(input, output, stop);
+            return self.deflate_decompress_core_copy_16(input, output, ctl);
         }
-        self.deflate_decompress_core(input, output, stop)
+        self.deflate_decompress_core(input, output, ctl)
     }
 
     fn deflate_decompress_core(
         &mut self,
         input: &[u8],
         output: &mut [u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: DecodeControl<'_>,
     ) -> Result<(usize, usize), DecompressionError> {
         // x86-64-v4 (AVX-512) build of this loop for inputs of 16 KiB and up.
         // Time vs fdeflate on zenpng's 106 PNG streams, Ryzen 9 9950X3D (Zen
@@ -1487,25 +1687,27 @@ impl Decompressor {
             if input.len() >= ONESHOT_V4_MIN_INPUT
                 && let Some(token) = archmage::X64V4Token::summon()
             {
-                return oneshot_v4::core_v4(token, self, input, output, stop);
+                return oneshot_v4::core_v4(token, self, input, output, ctl);
             }
         }
-        match (wants_double_literals(input.len()), stop) {
-            (false, Some(stop)) => {
-                self.deflate_decompress_core_impl::<false, false, false>(input, output, &stop)
-            }
+        match (wants_double_literals(input.len()), ctl.stop) {
+            (false, Some(stop)) => self.deflate_decompress_core_impl::<false, false, false>(
+                input, output, &stop, ctl.report,
+            ),
             (false, None) => self.deflate_decompress_core_impl::<false, false, false>(
                 input,
                 output,
                 &enough::Unstoppable,
+                ctl.report,
             ),
-            (true, Some(stop)) => {
-                self.deflate_decompress_core_impl::<true, false, false>(input, output, &stop)
-            }
+            (true, Some(stop)) => self.deflate_decompress_core_impl::<true, false, false>(
+                input, output, &stop, ctl.report,
+            ),
             (true, None) => self.deflate_decompress_core_impl::<true, false, false>(
                 input,
                 output,
                 &enough::Unstoppable,
+                ctl.report,
             ),
         }
     }
@@ -1517,16 +1719,16 @@ impl Decompressor {
         &mut self,
         input: &[u8],
         output: &mut [u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: DecodeControl<'_>,
     ) -> Result<(usize, usize), DecompressionError> {
         #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
         {
             use archmage::SimdToken;
             if let Some(token) = archmage::X64V4Token::summon() {
-                return oneshot_v4::core_v4_copy_16(token, self, input, output, stop);
+                return oneshot_v4::core_v4_copy_16(token, self, input, output, ctl);
             }
         }
-        self.deflate_decompress_core_impl::<true, false, true>(input, output, &stop)
+        self.deflate_decompress_core_impl::<true, false, true>(input, output, &ctl.stop, ctl.report)
     }
 
     #[inline(always)]
@@ -1548,11 +1750,13 @@ impl Decompressor {
         input: &[u8],
         output: &mut [u8],
         stop: &impl enough::Stop,
+        report: DecodeReport<'_>,
     ) -> Result<(usize, usize), DecompressionError> {
         self.deflate_decompress_core_with_offset::<COMPOUND, FUSE_MAX_RUNS, COPY_16>(
             input,
             output,
             stop,
+            report,
             #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
             |word, packed| {
                 let entry = packed as u32;
@@ -1571,6 +1775,7 @@ impl Decompressor {
         input: &[u8],
         output: &mut [u8],
         stop: &impl enough::Stop,
+        report: DecodeReport<'_>,
         #[cfg(all(feature = "avx512", target_arch = "x86_64"))] offset_extra: impl Fn(u64, u64) -> u64,
     ) -> Result<(usize, usize), DecompressionError> {
         // No x86-64-v3 build of this loop (unlike the streaming decoder):
@@ -1606,6 +1811,7 @@ impl Decompressor {
         let mut packed_offsets = [0u64; OFFSET_ENOUGH];
         let mut in_pos: usize = 0;
         let mut out_pos: usize = 0;
+        let mut reported_out: usize = 0;
         let mut bitbuf: u64 = 0;
         let mut bitsleft: u32 = 0;
         let mut overread_count: usize = 0;
@@ -1845,6 +2051,7 @@ impl Decompressor {
                 output[out_pos..out_pos + len].copy_from_slice(&input[in_pos..in_pos + len]);
                 in_pos += len;
                 out_pos += len;
+                report.report_up_to(out_pos, &mut reported_out);
 
                 if is_final {
                     break;
@@ -2135,6 +2342,7 @@ impl Decompressor {
                 if slice_cursor {
                     in_pos = input.len() - remaining.len();
                 }
+                report.report_up_to(out_pos, &mut reported_out);
             }
 
             // --- Generic decode loop (handles remainder after fastloop) ---
@@ -2145,6 +2353,7 @@ impl Decompressor {
                 let mut next_stop_check = out_pos + DECOMPRESS_STOP_INTERVAL;
                 loop {
                     if out_pos >= next_stop_check {
+                        report.report_up_to(out_pos, &mut reported_out);
                         stop.check()?;
                         next_stop_check = out_pos + DECOMPRESS_STOP_INTERVAL;
                     }
@@ -2285,6 +2494,8 @@ impl Decompressor {
                 }
             }
 
+            report.report_up_to(out_pos, &mut reported_out);
+
             if is_final {
                 break;
             }
@@ -2298,6 +2509,7 @@ impl Decompressor {
 
         // Compute actual input consumed
         let actual_in = in_pos - ((final_bitsleft / 8) as usize - overread_count);
+        report.report_up_to(out_pos, &mut reported_out);
 
         Ok((actual_in, out_pos))
     }
@@ -2405,7 +2617,8 @@ mod tests {
                 .deflate_decompress_core_impl::<false, false, false>(
                     fixed,
                     &mut output,
-                    &enough::Unstoppable
+                    &enough::Unstoppable,
+                    DecodeReport::none(),
                 )
                 .unwrap(),
             (fixed.len(), output.len())
@@ -2419,7 +2632,8 @@ mod tests {
                 .deflate_decompress_core_impl::<true, false, false>(
                     fixed,
                     &mut output,
-                    &enough::Unstoppable
+                    &enough::Unstoppable,
+                    DecodeReport::none(),
                 )
                 .unwrap(),
             (fixed.len(), output.len())
@@ -4033,12 +4247,13 @@ mod oneshot_v4 {
         d: &mut Decompressor,
         input: &[u8],
         output: &mut [u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: DecodeControl<'_>,
     ) -> Result<(usize, usize), DecompressionError> {
         d.deflate_decompress_core_with_offset::<true, true, true>(
             input,
             output,
-            &stop,
+            &ctl.stop,
+            ctl.report,
             |word, packed| core::arch::x86_64::_bextr2_u64(word, packed >> 32),
         )
     }
@@ -4049,14 +4264,17 @@ mod oneshot_v4 {
         d: &mut Decompressor,
         input: &[u8],
         output: &mut [u8],
-        stop: Option<&dyn enough::Stop>,
+        ctl: DecodeControl<'_>,
     ) -> Result<(usize, usize), DecompressionError> {
-        match stop {
-            Some(stop) => d.deflate_decompress_core_impl::<true, true, false>(input, output, &stop),
+        match ctl.stop {
+            Some(stop) => d.deflate_decompress_core_impl::<true, true, false>(
+                input, output, &stop, ctl.report,
+            ),
             None => d.deflate_decompress_core_impl::<true, true, false>(
                 input,
                 output,
                 &enough::Unstoppable,
+                ctl.report,
             ),
         }
     }

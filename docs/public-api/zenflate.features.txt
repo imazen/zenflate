@@ -10,16 +10,16 @@
 ## summary
 #
 #   pub types (struct/enum/trait/alias)         4
-#   free functions                              4
+#   free functions                              8
 #   struct fields                              12
 #   trait roster entries (type × trait)        14
 #   auto-trait-complete types                   2
 #
 # per-module pub lines:
-#   (root)                           10
-#   decompress                       10
+#   (root)                           12
+#   decompress                       12
 
-## items (16 lines)
+## items (18 lines)
 
 pub decompress::ScanError::error: error::DecompressionError
 pub decompress::ScanError::input_pos: usize
@@ -36,7 +36,9 @@ pub ScanOutcome::input_consumed: usize
 pub ScanOutcome::output_len: usize
 pub ScanOutcome::stopped: bool
 pub fn deflate_scan(&[u8], core::option::Option<usize>, impl enough::Stop) -> core::result::Result<ScanOutcome, ScanError> [also: decompress]
+pub fn deflate_scan_with_pulse(&[u8], core::option::Option<usize>, &dyn how_far::pulse::Pulse) -> core::result::Result<ScanOutcome, ScanError> [also: decompress]
 pub fn zlib_scan(&[u8], core::option::Option<usize>, impl enough::Stop) -> core::result::Result<ScanOutcome, ScanError> [also: decompress]
+pub fn zlib_scan_with_pulse(&[u8], core::option::Option<usize>, &dyn how_far::pulse::Pulse) -> core::result::Result<ScanOutcome, ScanError> [also: decompress]
 
 ## trait impls (2 types)
 

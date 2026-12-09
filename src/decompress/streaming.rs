@@ -4,12 +4,12 @@
 //! works with any input source via the [`InputSource`] trait. Supports
 //! `no_std + alloc` environments.
 //!
-//! # Cancellation
+//! # Cancellation and progress
 //!
-//! Unlike the whole-buffer [`Decompressor`], the streaming
-//! API doesn't take a `Stop` parameter — the caller controls the loop and can
-//! check cancellation between `fill()` calls. Each `fill()` call is bounded by
-//! the output capacity, so it completes quickly.
+//! Callers can either check cancellation between [`StreamDecompressor::fill`]
+//! calls (each `fill()` is bounded by the output capacity) or pass a
+//! [`how_far::Pulse`] to [`StreamDecompressor::fill_with_pulse`] for
+//! per-step cancellation checks and incremental output-byte progress reporting.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -741,6 +741,39 @@ impl<S: InputSource> StreamDecompressor<S> {
     /// Returns a reference to available decompressed output (same as `peek()`).
     /// Call `peek()`/`advance()` to consume output, then `fill()` again.
     pub fn fill(&mut self) -> Result<&[u8], StreamError<S::Error>> {
+        self.fill_with_pulse(&how_far::NoPulse)
+    }
+
+    /// Pull from source and decompress into the internal buffer while
+    /// checking cancellation and reporting newly decompressed bytes through
+    /// a [`how_far::Pulse`].
+    ///
+    /// Cancellation is checked before decoding begins (when the stream is not
+    /// already [`is_done`](Self::is_done)) and on each internal state-machine
+    /// step. Newly produced output bytes are reported via
+    /// [`how_far::Report::advance`] whenever `pulse.may_report()` is `true`.
+    pub fn fill_with_pulse(
+        &mut self,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<&[u8], StreamError<S::Error>> {
+        let stop = if pulse.may_stop() {
+            Some(pulse as &dyn enough::Stop)
+        } else {
+            None
+        };
+        let report = if how_far::Report::may_report(pulse) {
+            Some(pulse)
+        } else {
+            None
+        };
+
+        if self.state != StreamState::Done
+            && let Some(s) = stop
+        {
+            s.check()
+                .map_err(|reason| StreamError::Decompress(DecompressionError::from(reason)))?;
+        }
+
         if self.peek_len() >= self.capacity || self.state == StreamState::Done {
             return Ok(self.peek());
         }
@@ -750,6 +783,12 @@ impl<S: InputSource> StreamDecompressor<S> {
         }
 
         loop {
+            if self.state != StreamState::Done
+                && let Some(s) = stop
+            {
+                s.check()
+                    .map_err(|reason| StreamError::Decompress(DecompressionError::from(reason)))?;
+            }
             let prev_write_pos = self.write_pos;
 
             match self.state {
@@ -817,6 +856,9 @@ impl<S: InputSource> StreamDecompressor<S> {
             // Track output progress for limit and stall checks
             let output_delta = self.write_pos - prev_write_pos;
             if output_delta > 0 {
+                if let Some(p) = report {
+                    p.advance(output_delta as u64);
+                }
                 self.total_decompressed += output_delta as u64;
                 self.blocks_without_output = 0;
 

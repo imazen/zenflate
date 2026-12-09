@@ -18,11 +18,12 @@ use crate::matchfinder::bt::{BtMatchfinder, LzMatch};
 use super::bitstream::OutputBitstream;
 use super::block::{
     BlockOutput, DeflateCodes, DeflateFreqs, EXTRA_PRECODE_BITS, LENGTH_SLOT,
-    compute_precode_items, compute_precode_items_best, finish_block_with_codes, flush_block,
-    flush_block_best, make_huffman_codes, make_huffman_codes_best,
+    compute_precode_items, exact_dynamic_block_bits, finish_block_with_codes, flush_block,
+    flush_block_best, make_huffman_codes, make_huffman_codes_best_with_scratch,
 };
 use super::block_split::{BlockSplitStats, MIN_BLOCK_LENGTH, NUM_OBSERVATION_TYPES};
 use super::huffman::{make_huffman_code, optimize_huffman_for_rle};
+use super::katajainen::HuffmanScratch;
 use super::png_mode::{RunsGuard, encoded_bits};
 use super::sequences::Sequence;
 use super::{SOFT_MAX_BLOCK_LENGTH, choose_min_match_len};
@@ -183,6 +184,8 @@ pub(crate) struct NearOptimalState {
     pub min_bits_to_use_nonfinal_path: u32,
     /// Maximum block length to consider static Huffman optimization.
     pub max_len_to_optimize_static_block: u32,
+    /// Reusable Katajainen scratch buffers for exact precode and Huffman scoring.
+    pub huff_scratch: HuffmanScratch,
 }
 
 impl NearOptimalState {
@@ -209,6 +212,7 @@ impl NearOptimalState {
             min_improvement_to_continue,
             min_bits_to_use_nonfinal_path,
             max_len_to_optimize_static_block,
+            huff_scratch: HuffmanScratch::new(),
         });
         init_offset_slot_full(&mut s.offset_slot_full);
         s
@@ -558,15 +562,10 @@ fn choose_all_literals(
     make_huffman_codes(freqs, codes);
 }
 
-/// Compute the true (exact) dynamic block cost from freqs and codes.
-///
-/// Includes the dynamic Huffman header cost. When `use_best_precode` is true,
-/// searches all valid RLE flag combinations for the smallest tree header.
-fn compute_true_cost_inner(
-    freqs: &DeflateFreqs,
-    codes: &DeflateCodes,
-    use_best_precode: bool,
-) -> u32 {
+/// Compute the true dynamic block cost matching C libdeflate's exact precode
+/// builder (`make_huffman_code`), used in `libdeflate_compat` mode to guarantee
+/// 100% byte-identical output with C libdeflate levels 10..=12.
+fn compute_true_cost_libdeflate(freqs: &DeflateFreqs, codes: &DeflateCodes) -> u32 {
     let mut cost = 0u32;
 
     // Count active symbols
@@ -586,44 +585,36 @@ fn compute_true_cost_inner(
     combined_lens[num_litlen_syms..num_litlen_syms + num_offset_syms]
         .copy_from_slice(&codes.lens_offset[..num_offset_syms]);
 
-    if use_best_precode {
-        let mut scratch = super::katajainen::HuffmanScratch::new();
-        let best = compute_precode_items_best(&combined_lens[..total_lens], &mut scratch);
-        cost += best.cost;
-    } else {
-        // Compute precode with default flags
-        let mut precode_freqs = [0u32; DEFLATE_NUM_PRECODE_SYMS as usize];
-        let mut precode_items =
-            [0u32; (DEFLATE_NUM_LITLEN_SYMS + DEFLATE_NUM_OFFSET_SYMS) as usize];
-        compute_precode_items(
-            &combined_lens[..total_lens],
-            &mut precode_freqs,
-            &mut precode_items,
-        );
+    // Compute precode with default flags
+    let mut precode_freqs = [0u32; DEFLATE_NUM_PRECODE_SYMS as usize];
+    let mut precode_items = [0u32; (DEFLATE_NUM_LITLEN_SYMS + DEFLATE_NUM_OFFSET_SYMS) as usize];
+    compute_precode_items(
+        &combined_lens[..total_lens],
+        &mut precode_freqs,
+        &mut precode_items,
+    );
 
-        let mut precode_lens = [0u8; DEFLATE_NUM_PRECODE_SYMS as usize];
-        let mut precode_codewords = [0u32; DEFLATE_NUM_PRECODE_SYMS as usize];
-        make_huffman_code(
-            DEFLATE_NUM_PRECODE_SYMS as usize,
-            DEFLATE_MAX_PRE_CODEWORD_LEN,
-            &precode_freqs,
-            &mut precode_lens,
-            &mut precode_codewords,
-        );
-        let _ = precode_codewords;
+    let mut precode_lens = [0u8; DEFLATE_NUM_PRECODE_SYMS as usize];
+    let mut precode_codewords = [0u32; DEFLATE_NUM_PRECODE_SYMS as usize];
+    make_huffman_code(
+        DEFLATE_NUM_PRECODE_SYMS as usize,
+        DEFLATE_MAX_PRE_CODEWORD_LEN,
+        &precode_freqs,
+        &mut precode_lens,
+        &mut precode_codewords,
+    );
+    let _ = precode_codewords;
 
-        let mut num_explicit_lens = DEFLATE_NUM_PRECODE_SYMS as usize;
-        while num_explicit_lens > 4
-            && precode_lens[DEFLATE_PRECODE_LENS_PERMUTATION[num_explicit_lens - 1] as usize] == 0
-        {
-            num_explicit_lens -= 1;
-        }
+    let mut num_explicit_lens = DEFLATE_NUM_PRECODE_SYMS as usize;
+    while num_explicit_lens > 4
+        && precode_lens[DEFLATE_PRECODE_LENS_PERMUTATION[num_explicit_lens - 1] as usize] == 0
+    {
+        num_explicit_lens -= 1;
+    }
 
-        cost += 5 + 5 + 4 + 3 * num_explicit_lens as u32;
-        for sym in 0..DEFLATE_NUM_PRECODE_SYMS as usize {
-            cost +=
-                precode_freqs[sym] * (precode_lens[sym] as u32 + EXTRA_PRECODE_BITS[sym] as u32);
-        }
+    cost += 5 + 5 + 4 + 3 * num_explicit_lens as u32;
+    for sym in 0..DEFLATE_NUM_PRECODE_SYMS as usize {
+        cost += precode_freqs[sym] * (precode_lens[sym] as u32 + EXTRA_PRECODE_BITS[sym] as u32);
     }
 
     // Literal cost
@@ -936,19 +927,278 @@ pub(crate) fn optimize_and_flush_block(
     max_search_depth: u32,
     effort: u32,
     libdeflate_compat: bool,
-    mut guard: Option<NearOptGuard<'_>>,
+    guard: Option<NearOptGuard<'_>>,
     ctl: super::budget::Control<'_>,
 ) -> Result<bool, crate::CompressionError> {
-    // In libdeflate compat mode, suppress all ECT-derived optimizations
-    // to maintain byte-identical output with C libdeflate.
-    let use_best_precode = !libdeflate_compat && effort >= 23;
+    if libdeflate_compat {
+        return optimize_and_flush_block_libdeflate(
+            ns,
+            os,
+            block_begin,
+            block_length,
+            cache_end,
+            is_first_block,
+            is_final_block,
+            freqs,
+            codes,
+            static_codes,
+            split_stats,
+            max_search_depth,
+            ctl,
+        );
+    }
 
+    optimize_and_flush_block_native(
+        ns,
+        os,
+        block_begin,
+        block_length,
+        cache_end,
+        is_first_block,
+        is_final_block,
+        freqs,
+        codes,
+        static_codes,
+        split_stats,
+        max_search_depth,
+        effort,
+        guard,
+        ctl,
+    )
+}
+
+/// Byte-identical C libdeflate near-optimal block optimizer (`libdeflate(10..=12)`).
+#[allow(clippy::too_many_arguments)]
+fn optimize_and_flush_block_libdeflate(
+    ns: &mut NearOptimalState,
+    os: &mut OutputBitstream<'_>,
+    block_begin: &[u8],
+    block_length: u32,
+    cache_end: usize,
+    is_first_block: bool,
+    is_final_block: bool,
+    freqs: &mut DeflateFreqs,
+    codes: &mut DeflateCodes,
+    static_codes: &DeflateCodes,
+    split_stats: &BlockSplitStats,
+    max_search_depth: u32,
+    ctl: super::budget::Control<'_>,
+) -> Result<bool, crate::CompressionError> {
     let mut num_passes_remaining = ns.max_optim_passes;
     let mut best_true_cost = u32::MAX;
 
+    choose_all_literals(block_begin, block_length, freqs, codes);
+    let only_lits_cost = compute_true_cost_libdeflate(freqs, codes);
+
+    if ctl.poll()? == super::budget::PollAction::SoftTimeout {
+        set_costs_from_codes(&mut ns.costs, codes);
+        let seq = Sequence {
+            litrunlen_and_length: block_length,
+            offset: 0,
+            offset_slot: 0,
+        };
+        flush_block(
+            os,
+            block_begin,
+            block_length as usize,
+            BlockOutput::Sequences(&[seq]),
+            freqs,
+            codes,
+            static_codes,
+            is_final_block,
+        );
+        return Ok(true);
+    }
+
+    set_initial_costs(
+        ns,
+        freqs,
+        split_stats,
+        max_search_depth,
+        block_length,
+        is_first_block,
+    );
+
+    let mut static_cost = u32::MAX;
+    if block_length <= ns.max_len_to_optimize_static_block {
+        ns.costs_saved = ns.costs.clone();
+        set_costs_from_codes(&mut ns.costs, static_codes);
+        static_cost = find_min_cost_path(
+            &mut ns.path_work,
+            &ns.costs,
+            &ns.offset_slot_full,
+            block_length,
+            &ns.match_cache,
+            cache_end,
+            freqs,
+            codes,
+        ) / BIT_COST;
+        static_cost += 7;
+        ns.costs = ns.costs_saved.clone();
+    }
+
+    let mut saved_path_available = false;
+    let mut true_cost;
+    let mut timed_out = false;
+    loop {
+        find_min_cost_path(
+            &mut ns.path_work,
+            &ns.costs,
+            &ns.offset_slot_full,
+            block_length,
+            &ns.match_cache,
+            cache_end,
+            freqs,
+            codes,
+        );
+
+        true_cost = compute_true_cost_libdeflate(freqs, codes);
+
+        if true_cost + ns.min_improvement_to_continue > best_true_cost {
+            break;
+        }
+
+        best_true_cost = true_cost;
+        ns.costs_saved = ns.costs.clone();
+        set_costs_from_codes(&mut ns.costs, codes);
+
+        num_passes_remaining -= 1;
+        if num_passes_remaining == 0 || ns.costs == ns.costs_saved {
+            saved_path_available = false;
+            break;
+        }
+        if ctl.poll()? == super::budget::PollAction::SoftTimeout {
+            timed_out = true;
+            saved_path_available = false;
+            break;
+        }
+
+        core::mem::swap(&mut ns.path_work, &mut ns.saved_path);
+        saved_path_available = true;
+    }
+
+    if only_lits_cost.min(static_cost) < best_true_cost {
+        if only_lits_cost < static_cost {
+            choose_all_literals(block_begin, block_length, freqs, codes);
+            set_costs_from_codes(&mut ns.costs, codes);
+            let seq = Sequence {
+                litrunlen_and_length: block_length,
+                offset: 0,
+                offset_slot: 0,
+            };
+            flush_block(
+                os,
+                block_begin,
+                block_length as usize,
+                BlockOutput::Sequences(&[seq]),
+                freqs,
+                codes,
+                static_codes,
+                is_final_block,
+            );
+            return Ok(true);
+        } else {
+            set_costs_from_codes(&mut ns.costs, static_codes);
+            find_min_cost_path(
+                &mut ns.path_work,
+                &ns.costs,
+                &ns.offset_slot_full,
+                block_length,
+                &ns.match_cache,
+                cache_end,
+                freqs,
+                codes,
+            );
+        }
+    } else if true_cost >= best_true_cost + ns.min_bits_to_use_nonfinal_path
+        || (timed_out && true_cost > best_true_cost)
+    {
+        ns.costs = ns.costs_saved.clone();
+        if saved_path_available {
+            core::mem::swap(&mut ns.path_work, &mut ns.saved_path);
+            freqs.reset();
+            tally_item_list(
+                &ns.path_work[DP_AHEAD..],
+                block_length,
+                &ns.offset_slot_full,
+                freqs,
+            );
+            make_huffman_codes(freqs, codes);
+        } else {
+            find_min_cost_path(
+                &mut ns.path_work,
+                &ns.costs,
+                &ns.offset_slot_full,
+                block_length,
+                &ns.match_cache,
+                cache_end,
+                freqs,
+                codes,
+            );
+        }
+        set_costs_from_codes(&mut ns.costs, codes);
+    }
+
+    flush_block(
+        os,
+        block_begin,
+        block_length as usize,
+        BlockOutput::Optimum {
+            items: &ns.path_work[DP_AHEAD..],
+            block_length: block_length as usize,
+            offset_slot_full: &ns.offset_slot_full,
+        },
+        freqs,
+        codes,
+        static_codes,
+        is_final_block,
+    );
+
+    Ok(false)
+}
+
+/// Native multi-trajectory near-optimal block optimizer (`new(23..=30)` and
+/// `png(19..=30)`):
+///
+/// - **Phase A**: clean unblended fixed-point convergence scored with exact
+///   precode bit cost (`exact_dynamic_block_bits`), retaining the strictly best
+///   parse `(saved_path, best_freqs, best_codes, costs_saved)` on every pass.
+/// - **Phase B** (`effort >= 27`): RLE-smoothed restart from `best_freqs` plus
+///   `1` (`effort == 29`) or `2` (`effort >= 30`) deterministic `MwcRng`
+///   diversified restarts from `costs_saved`, adopting only strict improvements.
+/// - **Phase C**: direct restore of the winning parse without redundant DP,
+///   exact-scored multi-strategy Huffman refinement (`effort >= 26`), optional
+///   runs-only guard, and best-precode flush.
+#[allow(clippy::too_many_arguments)]
+fn optimize_and_flush_block_native(
+    ns: &mut NearOptimalState,
+    os: &mut OutputBitstream<'_>,
+    block_begin: &[u8],
+    block_length: u32,
+    cache_end: usize,
+    is_first_block: bool,
+    is_final_block: bool,
+    freqs: &mut DeflateFreqs,
+    codes: &mut DeflateCodes,
+    static_codes: &DeflateCodes,
+    split_stats: &BlockSplitStats,
+    max_search_depth: u32,
+    effort: u32,
+    mut guard: Option<NearOptGuard<'_>>,
+    ctl: super::budget::Control<'_>,
+) -> Result<bool, crate::CompressionError> {
+    let use_best_precode = effort >= 23;
+    let max_passes = ns.max_optim_passes;
+
     // Consider all-literals encoding
     choose_all_literals(block_begin, block_length, freqs, codes);
-    let only_lits_cost = compute_true_cost_inner(freqs, codes, use_best_precode);
+    let only_lits_cost = exact_dynamic_block_bits(
+        freqs,
+        &codes.lens_litlen,
+        &codes.lens_offset,
+        use_best_precode,
+        &mut ns.huff_scratch,
+    );
 
     if ctl.poll()? == super::budget::PollAction::SoftTimeout {
         set_costs_from_codes(&mut ns.costs, codes);
@@ -980,55 +1230,35 @@ pub(crate) fn optimize_and_flush_block(
         is_first_block,
     );
 
-    // Consider static Huffman for small blocks
+    // Consider static Huffman for small blocks (including 3-bit block header)
     let mut static_cost = u32::MAX;
     if block_length <= ns.max_len_to_optimize_static_block {
         ns.costs_saved = ns.costs.clone();
         set_costs_from_codes(&mut ns.costs, static_codes);
-        static_cost = find_min_cost_path(
-            &mut ns.path_work,
-            &ns.costs,
-            &ns.offset_slot_full,
-            block_length,
-            &ns.match_cache,
-            cache_end,
-            freqs,
-            codes,
-        ) / BIT_COST;
-        static_cost += 7; // end-of-block symbol cost for static
+        static_cost = 3
+            + find_min_cost_path(
+                &mut ns.path_work,
+                &ns.costs,
+                &ns.offset_slot_full,
+                block_length,
+                &ns.match_cache,
+                cache_end,
+                freqs,
+                codes,
+            ) / BIT_COST
+            + 7;
         ns.costs = ns.costs_saved.clone();
     }
 
-    // Increase max passes for high effort levels (not in libdeflate compat mode)
-    let max_passes = if libdeflate_compat {
-        num_passes_remaining
-    } else if effort >= 29 {
-        30
-    } else if effort >= 28 {
-        20
-    } else {
-        num_passes_remaining
-    };
-    num_passes_remaining = max_passes;
-
-    let use_diversification = !libdeflate_compat && effort >= 28;
-    let use_milestone_rle = !libdeflate_compat && effort >= 26;
-
-    let mut rng = MwcRng::new(block_length.wrapping_mul(0x9E3779B9));
-    let mut no_improvement_count = 0u32;
-    let mut pass_number = 0u32;
-    let mut checkpoint_costs: Option<DeflateCosts> = None;
-    let mut diversification_attempts = 0u32;
-    let mut prev_costs: Option<DeflateCosts> = None;
-    let mut saved_path_available = false;
-
-    // Keep the cost for the current path, frequencies and codes together.
-    let mut true_cost;
+    let mut best_true_cost = u32::MAX;
+    let mut best_freqs = DeflateFreqs::default();
+    let mut best_codes = DeflateCodes::default();
+    let mut passes_used = 0u32;
     let mut timed_out = false;
-    // Iterative optimization loop
-    loop {
-        pass_number += 1;
 
+    // ---- Phase A: clean unblended fixed-point convergence ----
+    loop {
+        passes_used += 1;
         find_min_cost_path(
             &mut ns.path_work,
             &ns.costs,
@@ -1039,23 +1269,120 @@ pub(crate) fn optimize_and_flush_block(
             freqs,
             codes,
         );
+        let true_cost = exact_dynamic_block_bits(
+            freqs,
+            &codes.lens_litlen,
+            &codes.lens_offset,
+            use_best_precode,
+            &mut ns.huff_scratch,
+        );
 
-        true_cost = compute_true_cost_inner(freqs, codes, use_best_precode);
+        let prev_best = best_true_cost;
+        let improved = true_cost < best_true_cost;
+        if improved {
+            best_true_cost = true_cost;
+            core::mem::swap(&mut ns.path_work, &mut ns.saved_path);
+            best_freqs = freqs.clone();
+            best_codes = codes.clone();
+            ns.costs_saved = ns.costs.clone();
+        }
 
-        if true_cost + ns.min_improvement_to_continue > best_true_cost {
-            no_improvement_count += 1;
+        if !improved
+            || (prev_best != u32::MAX
+                && prev_best.saturating_sub(true_cost) < ns.min_improvement_to_continue)
+        {
+            break;
+        }
 
-            // Randomized diversification: when stuck, perturb costs
-            if use_diversification && no_improvement_count >= 2 && diversification_attempts < 3 {
-                diversification_attempts += 1;
+        let prev_pass_costs = ns.costs.clone();
+        set_costs_from_codes(&mut ns.costs, codes);
 
-                // Save checkpoint at first stall (pass 2+)
-                if checkpoint_costs.is_none() && pass_number >= 2 {
-                    checkpoint_costs = Some(ns.costs_saved.clone());
+        if passes_used >= max_passes || ns.costs == prev_pass_costs {
+            break;
+        }
+        if ctl.poll()? == super::budget::PollAction::SoftTimeout {
+            timed_out = true;
+            break;
+        }
+    }
+
+    // ---- Phase B: bounded restarts (RLE-smoothed + diversified) ----
+    if !timed_out && effort >= 27 && passes_used < max_passes {
+        // B1: RLE-smoothed restart from best_freqs (up to 2 passes)
+        if ctl.poll()? == super::budget::PollAction::SoftTimeout {
+            timed_out = true;
+        } else {
+            let mut rle_freqs = best_freqs.clone();
+            optimize_huffman_for_rle(&mut rle_freqs.litlen);
+            optimize_huffman_for_rle(&mut rle_freqs.offset);
+            let mut rle_codes = DeflateCodes::default();
+            make_huffman_codes(&rle_freqs, &mut rle_codes);
+            set_costs_from_codes(&mut ns.costs, &rle_codes);
+
+            for step in 0..2u32 {
+                if passes_used >= max_passes {
+                    break;
+                }
+                passes_used += 1;
+                find_min_cost_path(
+                    &mut ns.path_work,
+                    &ns.costs,
+                    &ns.offset_slot_full,
+                    block_length,
+                    &ns.match_cache,
+                    cache_end,
+                    freqs,
+                    codes,
+                );
+                let true_cost = exact_dynamic_block_bits(
+                    freqs,
+                    &codes.lens_litlen,
+                    &codes.lens_offset,
+                    use_best_precode,
+                    &mut ns.huff_scratch,
+                );
+                if true_cost < best_true_cost {
+                    best_true_cost = true_cost;
+                    core::mem::swap(&mut ns.path_work, &mut ns.saved_path);
+                    best_freqs = freqs.clone();
+                    best_codes = codes.clone();
+                    ns.costs_saved = ns.costs.clone();
+                }
+                if step == 0 && passes_used < max_passes {
+                    let prev_pass_costs = ns.costs.clone();
+                    set_costs_from_codes(&mut ns.costs, codes);
+                    if ns.costs == prev_pass_costs {
+                        break;
+                    }
+                    if ctl.poll()? == super::budget::PollAction::SoftTimeout {
+                        timed_out = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // B2: Deterministic MwcRng diversified restarts from best cost model
+        let num_restarts = if effort >= 30 {
+            2u32
+        } else if effort >= 29 {
+            1u32
+        } else {
+            0u32
+        };
+        if !timed_out && num_restarts > 0 && passes_used < max_passes {
+            let mut rng = MwcRng::new(block_length.wrapping_mul(0x9E37_79B9));
+            for _ in 0..num_restarts {
+                if timed_out || passes_used >= max_passes {
+                    break;
+                }
+                if ctl.poll()? == super::budget::PollAction::SoftTimeout {
+                    timed_out = true;
+                    break;
                 }
 
-                // Perturb ~33% of symbol costs with random other symbol costs
                 let saved = ns.costs_saved.clone();
+                ns.costs = saved.clone();
                 for lit in ns
                     .costs
                     .literal
@@ -1082,146 +1409,54 @@ pub(crate) fn optimize_and_flush_block(
                     }
                 }
 
-                no_improvement_count = 0;
-                num_passes_remaining -= 1;
-                if num_passes_remaining == 0 {
-                    break;
+                for step in 0..2u32 {
+                    if passes_used >= max_passes {
+                        break;
+                    }
+                    passes_used += 1;
+                    find_min_cost_path(
+                        &mut ns.path_work,
+                        &ns.costs,
+                        &ns.offset_slot_full,
+                        block_length,
+                        &ns.match_cache,
+                        cache_end,
+                        freqs,
+                        codes,
+                    );
+                    let true_cost = exact_dynamic_block_bits(
+                        freqs,
+                        &codes.lens_litlen,
+                        &codes.lens_offset,
+                        use_best_precode,
+                        &mut ns.huff_scratch,
+                    );
+                    if true_cost < best_true_cost {
+                        best_true_cost = true_cost;
+                        core::mem::swap(&mut ns.path_work, &mut ns.saved_path);
+                        best_freqs = freqs.clone();
+                        best_codes = codes.clone();
+                        ns.costs_saved = ns.costs.clone();
+                    }
+                    if step == 0 && passes_used < max_passes {
+                        let prev_pass_costs = ns.costs.clone();
+                        set_costs_from_codes(&mut ns.costs, codes);
+                        if ns.costs == prev_pass_costs {
+                            break;
+                        }
+                        if ctl.poll()? == super::budget::PollAction::SoftTimeout {
+                            timed_out = true;
+                            break;
+                        }
+                    }
                 }
-                if ctl.poll()? == super::budget::PollAction::SoftTimeout {
-                    timed_out = true;
-                    break;
-                }
-                continue;
             }
-
-            // If diversification didn't help, restore checkpoint
-            if !timed_out
-                && let Some(ref cp) = checkpoint_costs
-                && diversification_attempts >= 3
-            {
-                ns.costs = cp.clone();
-                // Re-run with checkpoint costs
-                find_min_cost_path(
-                    &mut ns.path_work,
-                    &ns.costs,
-                    &ns.offset_slot_full,
-                    block_length,
-                    &ns.match_cache,
-                    cache_end,
-                    freqs,
-                    codes,
-                );
-                true_cost = compute_true_cost_inner(freqs, codes, use_best_precode);
-                if true_cost < best_true_cost {
-                    best_true_cost = true_cost;
-                    ns.costs_saved = ns.costs.clone();
-                }
-            }
-            break;
-        }
-
-        best_true_cost = true_cost;
-        no_improvement_count = 0;
-        ns.costs_saved = ns.costs.clone();
-
-        // Save previous costs for blending
-        if use_diversification {
-            prev_costs = Some(ns.costs.clone());
-        }
-
-        set_costs_from_codes(&mut ns.costs, codes);
-
-        // Weighted cost blending (effort >= 28): after pass 2+, blend
-        // current costs with previous pass costs to slow convergence
-        // and explore more of the solution space.
-        if use_diversification
-            && pass_number >= 2
-            && let Some(ref prev) = prev_costs
-        {
-            // Blend: new = 1.0 * current + 0.5 * previous, normalized
-            for i in 0..DEFLATE_NUM_LITERALS as usize {
-                ns.costs.literal[i] = (2 * ns.costs.literal[i] + prev.literal[i]) / 3;
-            }
-            for i in DEFLATE_MIN_MATCH_LEN as usize..=DEFLATE_MAX_MATCH_LEN as usize {
-                ns.costs.length[i] = (2 * ns.costs.length[i] + prev.length[i]) / 3;
-            }
-            for i in 0..30 {
-                ns.costs.offset_slot[i] = (2 * ns.costs.offset_slot[i] + prev.offset_slot[i]) / 3;
-            }
-        }
-
-        // Milestone RLE application (effort >= 26): at passes 4, 8,
-        // apply optimize_huffman_for_rle to the current frequencies,
-        // rebuild codes, and use those as the cost model.
-        if use_milestone_rle && (pass_number == 4 || pass_number == 8) {
-            let mut rle_freqs = freqs.clone();
-            optimize_huffman_for_rle(&mut rle_freqs.litlen);
-            optimize_huffman_for_rle(&mut rle_freqs.offset);
-            let mut rle_codes = DeflateCodes::default();
-            make_huffman_codes(&rle_freqs, &mut rle_codes);
-            set_costs_from_codes(&mut ns.costs, &rle_codes);
-        }
-
-        num_passes_remaining -= 1;
-        // The same cost model produces the same items, frequencies, and codes.
-        // Milestone modes also depend on how many passes were attempted.
-        if num_passes_remaining == 0 || (!use_milestone_rle && ns.costs == ns.costs_saved) {
-            saved_path_available = false;
-            break;
-        }
-        if ctl.poll()? == super::budget::PollAction::SoftTimeout {
-            timed_out = true;
-            saved_path_available = false;
-            break;
-        }
-
-        if !use_milestone_rle {
-            // Keep this winning parse while evaluating the next cost model.
-            core::mem::swap(&mut ns.path_work, &mut ns.saved_path);
-            saved_path_available = true;
         }
     }
 
-    // Final milestone RLE pass
-    if !timed_out
-        && use_milestone_rle
-        && pass_number > 4
-        && ctl.poll()? == super::budget::PollAction::Continue
-    {
-        let mut rle_freqs = freqs.clone();
-        optimize_huffman_for_rle(&mut rle_freqs.litlen);
-        optimize_huffman_for_rle(&mut rle_freqs.offset);
-        let mut rle_codes = DeflateCodes::default();
-        make_huffman_codes(&rle_freqs, &mut rle_codes);
-
-        // Only use the RLE-smoothed costs if they produce improvement
-        let mut rle_costs = ns.costs.clone();
-        set_costs_from_codes(&mut rle_costs, &rle_codes);
-
-        find_min_cost_path(
-            &mut ns.path_work,
-            &rle_costs,
-            &ns.offset_slot_full,
-            block_length,
-            &ns.match_cache,
-            cache_end,
-            freqs,
-            codes,
-        );
-        true_cost = compute_true_cost_inner(freqs, codes, use_best_precode);
-        if true_cost < best_true_cost {
-            best_true_cost = true_cost;
-            ns.costs_saved = rle_costs;
-            set_costs_from_codes(&mut ns.costs, codes);
-        }
-    }
-
-    // Choose the best approach
-    let used_only_literals = false;
-
+    // ---- Phase C: restore winning parse, refine Huffman codes, flush ----
     if only_lits_cost.min(static_cost) < best_true_cost {
         if only_lits_cost < static_cost {
-            // Literal-only is best
             choose_all_literals(block_begin, block_length, freqs, codes);
             set_costs_from_codes(&mut ns.costs, codes);
             if !timed_out
@@ -1236,7 +1471,7 @@ pub(crate) fn optimize_and_flush_block(
                 offset: 0,
                 offset_slot: 0,
             };
-            let flush_fn = if use_best_precode {
+            let flush_fn = if use_best_precode && !timed_out {
                 flush_block_best
             } else {
                 flush_block
@@ -1266,50 +1501,24 @@ pub(crate) fn optimize_and_flush_block(
                 codes,
             );
         }
-    } else if true_cost >= best_true_cost + ns.min_bits_to_use_nonfinal_path
-        || (timed_out && true_cost > best_true_cost)
-    {
-        // Recover the non-final pass's path
-        ns.costs = ns.costs_saved.clone();
-        if saved_path_available {
-            core::mem::swap(&mut ns.path_work, &mut ns.saved_path);
-            freqs.reset();
-            tally_item_list(
-                &ns.path_work[DP_AHEAD..],
-                block_length,
-                &ns.offset_slot_full,
-                freqs,
-            );
-            make_huffman_codes(freqs, codes);
-        } else {
-            find_min_cost_path(
-                &mut ns.path_work,
-                &ns.costs,
-                &ns.offset_slot_full,
-                block_length,
-                &ns.match_cache,
-                cache_end,
-                freqs,
-                codes,
-            );
-        }
+    } else {
+        // Restore strictly best parse directly without redundant DP
+        core::mem::swap(&mut ns.path_work, &mut ns.saved_path);
+        *freqs = best_freqs;
+        *codes = best_codes;
         set_costs_from_codes(&mut ns.costs, codes);
     }
 
-    // Multi-strategy Huffman code refinement (effort >= 26):
-    // After the optimization loop converges, rebuild codes using the best
-    // of multiple frequency smoothing strategies. This can produce shorter
-    // total output because smoothed frequencies yield shorter tree headers
-    // even if data encoding is slightly longer.
-    let use_best_codes = !libdeflate_compat && effort >= 26 && !timed_out;
-    if use_best_codes {
-        make_huffman_codes_best(freqs, codes);
+    // Exact-scored multi-strategy Huffman code refinement (effort >= 26):
+    // Seeded with `codes` so it can only improve total block cost.
+    if effort >= 26 && !timed_out {
+        make_huffman_codes_best_with_scratch(freqs, codes, &mut ns.huff_scratch);
     }
     if !timed_out
         && let Some(g) = guard.as_mut()
         && g.flush_if_runs_win(os, block_length, freqs, codes, static_codes, is_final_block)
     {
-        return Ok(used_only_literals);
+        return Ok(false);
     }
 
     let flush_fn = if use_best_precode && !timed_out {
@@ -1332,7 +1541,7 @@ pub(crate) fn optimize_and_flush_block(
         is_final_block,
     );
 
-    Ok(used_only_literals)
+    Ok(false)
 }
 
 // ---- Statistics helpers ----

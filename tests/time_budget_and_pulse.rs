@@ -672,3 +672,262 @@ fn native_std_time_budget_constructor_and_getter() {
     c.set_time_budget(None);
     assert!(c.time_budget().is_none());
 }
+
+#[test]
+fn how_far_decode_pulse_oneshot_streaming_strips_and_scan() {
+    let data = mixed_payload(96 * 1024, 0x2026_1208);
+
+    // Compress in all 3 formats.
+    let mut comp = Compressor::new(CompressionLevel::balanced());
+    let mut raw = vec![0u8; Compressor::deflate_compress_bound(data.len())];
+    let n_raw = comp.deflate_compress(&data, &mut raw, Unstoppable).unwrap();
+    let mut zlib = vec![0u8; Compressor::zlib_compress_bound(data.len())];
+    let n_zlib = comp.zlib_compress(&data, &mut zlib, Unstoppable).unwrap();
+    let mut gzip = vec![0u8; Compressor::gzip_compress_bound(data.len())];
+    let n_gzip = comp.gzip_compress(&data, &mut gzip, Unstoppable).unwrap();
+
+    // 1. One-shot Decompressor::{deflate,zlib,gzip}_decompress_with_pulse
+    let mut dec = Decompressor::new();
+    for (name, format) in [("deflate", 0u8), ("zlib", 1), ("gzip", 2)] {
+        let pulse = TestPulse::new(None);
+        let mut out = vec![0u8; data.len() + 4096];
+        let outcome = match format {
+            0 => dec
+                .deflate_decompress_with_pulse(&raw[..n_raw], &mut out, &pulse)
+                .unwrap(),
+            1 => dec
+                .zlib_decompress_with_pulse(&zlib[..n_zlib], &mut out, &pulse)
+                .unwrap(),
+            _ => dec
+                .gzip_decompress_with_pulse(&gzip[..n_gzip], &mut out, &pulse)
+                .unwrap(),
+        };
+        assert_eq!(outcome.output_written, data.len(), "{name}: len");
+        assert_eq!(&out[..outcome.output_written], &data[..], "{name}: bytes");
+        assert_eq!(
+            pulse.total(),
+            Some(Total::Exact(data.len() as u64)),
+            "{name}: final total must be Exact(output_written)"
+        );
+        assert_eq!(
+            pulse.advanced(),
+            data.len() as u64,
+            "{name}: reported output bytes must equal output_written"
+        );
+        assert!(
+            pulse.advance_calls.load(Ordering::Relaxed) >= 1,
+            "{name}: should advance"
+        );
+        assert!(
+            pulse
+                .issues
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
+            "{name}: no plan errors"
+        );
+
+        // NoPulse and StopOnly work identically.
+        let mut out2 = vec![0u8; data.len()];
+        let stop_only = StopOnly::new(Unstoppable);
+        let o2 = match format {
+            0 => dec
+                .deflate_decompress_with_pulse(&raw[..n_raw], &mut out2, &stop_only)
+                .unwrap(),
+            1 => dec
+                .zlib_decompress_with_pulse(&zlib[..n_zlib], &mut out2, &NoPulse)
+                .unwrap(),
+            _ => dec
+                .gzip_decompress_with_pulse(&gzip[..n_gzip], &mut out2, &stop_only)
+                .unwrap(),
+        };
+        assert_eq!(&out2[..o2.output_written], &data[..], "{name}: inert pulse");
+
+        // Immediate cancellation via Pulse.
+        let cancel_pulse = TestPulse::new(Some(0));
+        let mut out3 = vec![0u8; data.len()];
+        let err = match format {
+            0 => dec
+                .deflate_decompress_with_pulse(&raw[..n_raw], &mut out3, &cancel_pulse)
+                .unwrap_err(),
+            1 => dec
+                .zlib_decompress_with_pulse(&zlib[..n_zlib], &mut out3, &cancel_pulse)
+                .unwrap_err(),
+            _ => dec
+                .gzip_decompress_with_pulse(&gzip[..n_gzip], &mut out3, &cancel_pulse)
+                .unwrap_err(),
+        };
+        assert_eq!(err, DecompressionError::Stopped(StopReason::Cancelled));
+        assert_eq!(err.as_stop_reason(), Some(StopReason::Cancelled));
+    }
+
+    // 2. Stored-block decompression reports progress via Pulse too.
+    let mut store_c = Compressor::new(CompressionLevel::none());
+    let mut stored = vec![0u8; Compressor::deflate_compress_bound(data.len())];
+    let n_stored = store_c
+        .deflate_compress(&data, &mut stored, Unstoppable)
+        .unwrap();
+    let stored_pulse = TestPulse::new(None);
+    let mut stored_out = vec![0u8; data.len()];
+    let stored_res = dec
+        .deflate_decompress_with_pulse(&stored[..n_stored], &mut stored_out, &stored_pulse)
+        .unwrap();
+    assert_eq!(&stored_out[..stored_res.output_written], &data[..]);
+    assert_eq!(stored_pulse.advanced(), data.len() as u64);
+    assert_eq!(stored_pulse.total(), Some(Total::Exact(data.len() as u64)));
+
+    // 3. StreamDecompressor::fill_with_pulse
+    {
+        let pulse = TestPulse::new(None);
+        let mut sd = StreamDecompressor::zlib(&zlib[..n_zlib], 8192);
+        let mut out = Vec::with_capacity(data.len());
+        while !sd.is_done() {
+            let chunk = sd.fill_with_pulse(&pulse).unwrap();
+            let n = chunk.len();
+            out.extend_from_slice(chunk);
+            sd.advance(n);
+        }
+        assert_eq!(out, data);
+        assert_eq!(pulse.advanced(), data.len() as u64);
+        assert!(pulse.advance_calls.load(Ordering::Relaxed) >= 2);
+
+        // Cancellation mid-stream via fill_with_pulse.
+        let cancel_pulse = TestPulse::new(Some(1));
+        let mut sd2 = StreamDecompressor::zlib(&zlib[..n_zlib], 4096);
+        let err = loop {
+            match sd2.fill_with_pulse(&cancel_pulse) {
+                Ok(chunk) => {
+                    let n = chunk.len();
+                    sd2.advance(n);
+                    assert!(!sd2.is_done(), "must cancel before completing");
+                }
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err.as_stop_reason(), Some(StopReason::Cancelled));
+    }
+
+    // 4. png::StripDecoder::fill_with_pulse
+    {
+        let mut sc = StripCompressor::new(CompressionLevel::png(6));
+        let mut strip_stream = sc.zlib_header().to_vec();
+        let mut starts = vec![0usize];
+        let mut adler = 1u32;
+        let parts: Vec<&[u8]> = data.chunks(data.len() / 2 + 1).collect();
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                starts.push(strip_stream.len());
+            }
+            let mut buf = vec![0u8; StripCompressor::bound(part.len())];
+            let n = sc
+                .compress(part, i + 1 == parts.len(), &mut buf, Unstoppable)
+                .unwrap();
+            strip_stream.extend_from_slice(&buf[..n]);
+            adler = adler32_combine(adler, adler32(1, part), part.len());
+        }
+        strip_stream.extend_from_slice(&adler.to_be_bytes());
+
+        let pulse = TestPulse::new(None);
+        let mut reconstructed = Vec::with_capacity(data.len());
+        for k in 0..parts.len() {
+            let begin = starts[k];
+            let end = starts.get(k + 1).copied().unwrap_or(strip_stream.len());
+            let mut sd = zenflate::png::StripDecoder::new(&strip_stream[begin..end], k == 0, 8192);
+            while !sd.is_done() {
+                let got = sd.fill_with_pulse(&pulse).unwrap();
+                let n = got.len();
+                reconstructed.extend_from_slice(got);
+                sd.advance(n);
+            }
+            assert_eq!(sd.ended_at_strip_boundary(), k + 1 != parts.len());
+        }
+        assert_eq!(reconstructed, data);
+        assert_eq!(pulse.advanced(), data.len() as u64);
+
+        let cancel_pulse = TestPulse::new(Some(0));
+        let mut sd_cancel =
+            zenflate::png::StripDecoder::new(&strip_stream[..starts[1]], true, 8192);
+        let err = sd_cancel.fill_with_pulse(&cancel_pulse).unwrap_err();
+        assert_eq!(err.as_stop_reason(), Some(StopReason::Cancelled));
+    }
+
+    // 5. deflate_scan_with_pulse & zlib_scan_with_pulse
+    #[cfg(feature = "scan")]
+    {
+        let p_raw = TestPulse::new(None);
+        let s_raw = zenflate::deflate_scan_with_pulse(&raw[..n_raw], None, &p_raw).unwrap();
+        assert_eq!(s_raw.output_len, data.len());
+        assert_eq!(s_raw.input_consumed, n_raw);
+        assert_eq!(p_raw.advanced(), data.len() as u64);
+        assert_eq!(p_raw.total(), Some(Total::Exact(data.len() as u64)));
+
+        let p_zlib = TestPulse::new(None);
+        let s_zlib = zenflate::zlib_scan_with_pulse(&zlib[..n_zlib], None, &p_zlib).unwrap();
+        assert_eq!(s_zlib.output_len, data.len());
+        assert_eq!(s_zlib.input_consumed, n_zlib);
+        assert_eq!(p_zlib.advanced(), data.len() as u64);
+        assert_eq!(p_zlib.total(), Some(Total::Exact(data.len() as u64)));
+
+        let p_stop = TestPulse::new(None);
+        let s_stop = zenflate::zlib_scan_with_pulse(&zlib[..n_zlib], Some(4096), &p_stop).unwrap();
+        assert!(s_stop.stopped);
+        assert_eq!(p_stop.advanced(), s_stop.output_len as u64);
+        assert_eq!(p_stop.total(), Some(Total::Exact(s_stop.output_len as u64)));
+
+        let p_cancel = TestPulse::new(Some(0));
+        let err = zenflate::zlib_scan_with_pulse(&zlib[..n_zlib], None, &p_cancel).unwrap_err();
+        assert_eq!(err.as_stop_reason(), Some(StopReason::Cancelled));
+    }
+}
+
+#[test]
+fn granular_effort_progression_three_decoder_parity_and_png_identity() {
+    let data = mixed_payload(24 * 1024, 0x9988_7766);
+    let fo_data = &data[..4 * 1024];
+
+    // Verify granular efforts across Turbo, NearOptimal, and FullOptimal bridge/peak.
+    for effort in [1u32, 2, 3, 4, 23, 25, 27, 29, 30, 31, 32, 33, 35, 44, 60] {
+        let payload = if effort >= 31 { fo_data } else { &data };
+        let mut c = Compressor::new(CompressionLevel::new(effort));
+        let mut out = vec![0u8; Compressor::zlib_compress_bound(payload.len())];
+        let n = c.zlib_compress(payload, &mut out, Unstoppable).unwrap();
+        verify_three_decoders_zlib(&out[..n], payload, &format!("new({effort})"));
+
+        // For effort >= 31, png(effort) must produce byte-identical output to new(effort).
+        if effort >= 31 {
+            let mut cp = Compressor::new(CompressionLevel::png(effort));
+            let mut out_p = vec![0u8; Compressor::zlib_compress_bound(payload.len())];
+            let np = cp.zlib_compress(payload, &mut out_p, Unstoppable).unwrap();
+            assert_eq!(
+                &out_p[..np],
+                &out[..n],
+                "png({effort}) must match new({effort}) byte-for-byte"
+            );
+        }
+    }
+
+    // Flat/run-heavy filtered-PNG-like payload: FullOptimal RunsGuard keeps
+    // 31..=60 at least as small as png(2) runs-only.
+    let mut flat = Vec::with_capacity(2048);
+    for row in 0..16u8 {
+        flat.push(1); // Sub filter byte
+        flat.extend(std::iter::repeat_n(0u8, 120));
+        flat.push(row.wrapping_mul(7));
+        flat.extend(std::iter::repeat_n(0u8, 6));
+    }
+    let mut out_runs = vec![0u8; Compressor::deflate_compress_bound(flat.len())];
+    let n_runs = Compressor::new(CompressionLevel::png(2))
+        .deflate_compress(&flat, &mut out_runs, Unstoppable)
+        .unwrap();
+    for effort in [31u32, 33, 44, 60] {
+        let mut out_fo = vec![0u8; Compressor::deflate_compress_bound(flat.len())];
+        let n_fo = Compressor::new(CompressionLevel::new(effort))
+            .deflate_compress(&flat, &mut out_fo, Unstoppable)
+            .unwrap();
+        verify_three_decoders_deflate(&out_fo[..n_fo], &flat, &format!("flat_fo({effort})"));
+        assert!(
+            n_fo <= n_runs,
+            "flat payload effort {effort} ({n_fo} B) regressed behind png(2) ({n_runs} B)"
+        );
+    }
+}

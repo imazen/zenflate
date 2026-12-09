@@ -155,7 +155,7 @@ decompressor.gzip_decompress(compressed, &mut out, Unstoppable)?;
 
 - [Compression levels](https://github.com/imazen/zenflate/blob/main/docs/usage.md#compression-levels) covers presets, effort 0–200 and libdeflate compatibility.
 - [PNG image data](https://github.com/imazen/zenflate/blob/main/docs/usage.md#png-image-data) and [PNG strips](https://github.com/imazen/zenflate/blob/main/docs/usage.md#png-strips-for-parallel-encode-and-decode) cover filtered rows, parallel strips and history.
-- [Parallel gzip](https://github.com/imazen/zenflate/blob/main/docs/usage.md#parallel-gzip-compression) and [cooperative cancellation](https://github.com/imazen/zenflate/blob/main/docs/usage.md#cancellation) cover long-running operations.
+- [Parallel gzip](https://github.com/imazen/zenflate/blob/main/docs/usage.md#parallel-gzip-compression) and [cancellation, time budgets, and `how-far` progress](https://github.com/imazen/zenflate/blob/main/docs/usage.md#cancellation-time-budgets-and-how-far-progress) cover cooperative `TimeBudget` (`with_time_budget`), `enough::Stop`, and `how_far::Pulse` (`*_with_pulse`) for long-running operations.
 
 ## Features
 
@@ -178,9 +178,11 @@ For a minimal, fast-to-compile decoder, disable default features:
 zenflate = { version = "0.5.1", default-features = false, features = ["std"] }
 ```
 
-That decode-only configuration has a single direct
-dependency (`enough`) — no proc macros, no SIMD — and still decodes all three
-formats with checksum verification (scalar Adler-32/CRC-32).
+That decode-only configuration has two minimal pure-Rust direct dependencies
+(`enough` and `how-far`) — no proc macros, no SIMD — and still decodes all
+three formats with checksum verification (scalar Adler-32/CRC-32) and
+streaming/progress support. Pure `no_std` builds without `alloc`
+(`default-features = false`) depend solely on `enough`.
 
 **Migrating from 0.3:** with `default-features = false`, add `compress` if you
 compress and `simd` if you want SIMD checksums; both were previously implied
@@ -200,22 +202,34 @@ own implementation. The core decompressor, matchfinders, Huffman construction,
 and block splitting trace back to libdeflate. On top of that foundation,
 zenflate pulls in techniques from several other projects and adds original work:
 
-- **Effort-based compression (0-200)** with named presets,
-  replacing libdeflate's fixed 0-12 levels. Includes two original matchfinder
-  designs (turbo, fast HT) for the low-effort range.
-- **Full-optimal compression** (Zopfli-style iterative squeeze), ported from
-  [zenzop](https://github.com/imazen/zenzop) with Katajainen bounded
-  package-merge for optimal length-limited Huffman codes.
-- **Multi-strategy Huffman optimization** combining Brotli-inspired frequency
-  smoothing, Zopfli-style RLE optimization, and max-bits sweeps to find the
-  smallest encoding per block.
+- **Effort-based compression (0–200)** with named presets, replacing
+  libdeflate's fixed 0–12 levels while retaining dedicated byte-identical C
+  parity via `CompressionLevel::libdeflate(0..=12)`. Includes progressive
+  `Turbo` (`1..=4`) and `FastHt` (`5..=9`) matchfinders, `Greedy`/`Lazy`/`Lazy2`
+  hash chains (`10..=22`), and multi-trajectory exact-scored near-optimal
+  parsing (`23..=30` and `png(19..=30)`).
+- **Full-optimal compression (`31..=200`)** (Zopfli-style iterative forward-DP
+  squeeze), ported from [zenzop](https://github.com/imazen/zenzop) with
+  Katajainen bounded package-merge for optimal length-limited Huffman codes.
+  Ramps smoothly from 3 iterations (`e31`) to 184 iterations (`e200`), using a
+  dual-scored standard Zopfli trajectory paired with expanded 32-combo precode
+  search, 8-combo auto-type block splitting, small-block fixed-Huffman DP
+  re-optimization, and a runs-only guard on flat or filtered blocks.
+- **Multi-strategy Huffman optimization** combining raw counts, Brotli-inspired
+  frequency smoothing, upstream Zopfli RLE smoothing (`OptimizeHuffmanForRle`),
+  and max-bits sweeps (`14..=9`) scored with exact dynamic tree header bit
+  counts to pick the smallest encoding per block.
 - **Parallel gzip compression** using pigz-style chunking with 32KB dictionary
   overlap and combined CRC-32 via GF(2) matrix.
 - **Streaming decompression** via a pull-based API that works in `no_std + alloc`.
 - **Snapshot/restore** (`CompressorSnapshot`) for branching compression state —
   try different inputs from the same point and pick the best result (designed
   for PNG filter selection).
-- **Cancellation** via the `Stop` trait for cooperative interruption.
+- **Cooperative time budgets, cancellation, and progress** via `TimeBudget`
+  (native `Instant` or custom `no_std`/WASM monotonic clock, finalizing valid
+  best-effort streams within documented bounds on expiry), `enough::Stop`, and
+  `how_far::Pulse` (`*_with_pulse`) across whole-buffer encode/decode, parallel
+  gzip, streaming decode, PNG strips, and count-only scan.
 
 SIMD acceleration for checksums (AVX2/AVX-512/PCLMULQDQ on x86, NEON/PMULL on
 aarch64, simd128 on WASM) uses [archmage](https://crates.io/crates/archmage).
@@ -256,8 +270,11 @@ The upstream copyright and permission notice is included in [LICENSE-LIBDEFLATE]
 
 ### Production Supply Chain
 
-- [enough] provides cooperative cancellation and is the sole dependency when
-  SIMD is disabled.
+- [enough] provides cooperative cancellation and is the sole dependency in pure
+  `no_std` builds without `alloc`.
+- [how-far](https://crates.io/crates/how-far) provides bounded progress and
+  cancellation pulses when `alloc` is enabled (including default and `std`
+  decode-only builds).
 - [archmage] handles runtime SIMD dispatch behind the `simd` feature. Its
   dependency tree includes Rust procedural-macro tooling at build time and
   `safe_unaligned_simd` wrappers around unaligned SIMD intrinsics.

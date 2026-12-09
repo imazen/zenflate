@@ -279,6 +279,17 @@ impl<S: InputSource> StripDecoder<S> {
         self.inner.fill()
     }
 
+    /// Decode more output while reporting decompressed bytes and checking
+    /// cancellation through a [`how_far::Pulse`].
+    ///
+    /// See [`StreamDecompressor::fill_with_pulse`].
+    pub fn fill_with_pulse(
+        &mut self,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<&[u8], StreamError<S::Error>> {
+        self.inner.fill_with_pulse(pulse)
+    }
+
     /// Decoded output not yet consumed; see [`StreamDecompressor::peek`].
     #[must_use]
     pub fn peek(&self) -> &[u8] {

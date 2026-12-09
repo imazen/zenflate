@@ -228,8 +228,10 @@ impl CompressionLevel {
     /// Create a compression level from an effort value (0-200). Clamps to 0-200.
     ///
     /// Higher effort = better compression ratio but slower.
-    /// Effort 31+ uses the Zopfli-style full-optimal parser, where
-    /// `iterations = effort - 16` (e.g., effort 31 = 15 iterations, 46 = 30).
+    /// Effort 31-200 uses the Zopfli-style full-optimal parser with a smooth
+    /// progression from 3 iterations (effort 31) through 15 iterations (effort
+    /// 43), exact peak scoring from effort 60 up, and 184 iterations at effort
+    /// 200.
     #[must_use]
     pub fn new(effort: u32) -> Self {
         let effort = effort.min(200);
@@ -553,15 +555,13 @@ impl CompressionLevel {
             };
         }
         if self.png_family && (19..=22).contains(&self.effort) {
-            // png(19..=22): near-optimal parsing (two passes, as new(23)) with
-            // a shallower binary-tree search, a time ramp up to png(23)'s
-            // (35, 75). One pass, or a depth under 16, lost to png(18) by up
-            // to 10% on some images (benchmarks/png_ladder_ramp_2026-10-07.txt).
+            // png(19..=22): near-optimal parsing ramping smoothly in search
+            // depth, nice match length, and DP passes up to png(23).
             let (depth, nice) = match self.effort {
                 19 => (16, 48),
-                20 => (24, 48),
-                21 => (24, 64),
-                _ => (35, 64),
+                20 => (22, 56),
+                21 => (28, 64),
+                _ => (35, 72),
             };
             return CompressionParams {
                 max_search_depth: depth,
@@ -577,7 +577,9 @@ impl CompressionLevel {
             | InternalStrategy::FastHt
             | InternalStrategy::HtGreedy => match self.effort {
                 0..=1 => (0, 16),
-                2..=4 => (0, 32),
+                2 => (0, 24),
+                3 => (0, 36),
+                4 => (0, 64),
                 5 => (0, 16),
                 6 => (0, 24),
                 7 => (0, 32),
@@ -606,14 +608,14 @@ impl CompressionLevel {
                 _ => (600, DEFLATE_MAX_MATCH_LEN),
             },
             InternalStrategy::NearOptimal => match self.effort {
-                0..=23 => (35, 75),
-                24 => (60, 100),
-                25 => (100, 150),
-                26 => (100, 150),
-                27 => (125, 200),
-                28 => (150, DEFLATE_MAX_MATCH_LEN),
-                29 => (200, DEFLATE_MAX_MATCH_LEN),
-                _ => (300, DEFLATE_MAX_MATCH_LEN),
+                0..=23 => (40, 80),
+                24 => (60, 110),
+                25 => (85, 140),
+                26 => (110, 170),
+                27 => (145, 210),
+                28 => (190, DEFLATE_MAX_MATCH_LEN),
+                29 => (250, DEFLATE_MAX_MATCH_LEN),
+                _ => (320, DEFLATE_MAX_MATCH_LEN),
             },
             // FullOptimal and Png have their own matchfinders; these params are not used.
             InternalStrategy::FullOptimal
@@ -665,9 +667,17 @@ impl CompressionLevel {
             };
         }
         match self.effort {
-            0..=25 => (2, 32, 32, 0),
-            26..=28 => (4, 16, 16, 1000),
-            _ => (10, 1, 1, 10000),
+            0..=19 => (2, 32, 32, 0),
+            20 => (3, 24, 24, 500),
+            21 => (3, 16, 16, 1000),
+            22 | 23 => (4, 16, 16, 1000),
+            24 => (5, 8, 8, 2000),
+            25 => (6, 4, 4, 4000),
+            26 => (8, 1, 1, 10000),
+            27 => (10, 1, 1, 10000),
+            28 => (12, 1, 1, 10000),
+            29 => (16, 1, 1, 10000),
+            _ => (22, 1, 1, 10000),
         }
     }
 }
@@ -941,9 +951,8 @@ impl Compressor {
                 None
             },
             full_optimal: if strategy == InternalStrategy::FullOptimal {
-                // iterations = effort - 16 (effort 31 → 15i, 46 → 30i, 76 → 60i)
-                let iterations = level.effort().saturating_sub(16) as u64;
-                Some(full_optimal::FullOptimalState::new(iterations.max(1)))
+                let cfg = full_optimal::FullOptimalConfig::from_effort(level.effort());
+                Some(full_optimal::FullOptimalState::new(cfg))
             } else {
                 None
             },
@@ -1156,9 +1165,15 @@ impl Compressor {
             }
             InternalStrategy::NearOptimal => self.compress_near_optimal(&mut os, input, ctl),
             InternalStrategy::FullOptimal => {
-                let fo = self.full_optimal.as_ref().unwrap();
-                let iterations = fo.iterations();
-                full_optimal::compress_full_optimal(&mut os, input, iterations, true, ctl)
+                let cfg = self.full_optimal.as_ref().unwrap().config();
+                full_optimal::compress_full_optimal(
+                    &mut os,
+                    input,
+                    cfg,
+                    &self.static_codes,
+                    true,
+                    ctl,
+                )
             }
             InternalStrategy::Png(params) => self.compress_png(&mut os, input, params, ctl),
             InternalStrategy::PngUltra => self.compress_png_ultra(&mut os, input, ctl),
@@ -2563,6 +2578,8 @@ impl Compressor {
         let mut in_next = self.chunk_start;
         let mut in_base_offset = 0usize;
 
+        let skip_limit = crate::matchfinder::turbo::TURBO_DEFAULT_SKIP_LIMIT;
+
         // Dictionary warm-up
         if self.chunk_start > 0 && in_next + 4 <= in_end {
             let mut warmup_hash = lz_hash(load_u32_le(input, 0), TURBO_MF_HASH_ORDER);
@@ -2571,6 +2588,7 @@ impl Compressor {
                 &mut in_base_offset,
                 0,
                 self.chunk_start as u32,
+                skip_limit,
                 &mut warmup_hash,
             );
         }
@@ -2712,6 +2730,7 @@ impl Compressor {
                                 &mut in_base_offset,
                                 in_next + 1,
                                 length - 1,
+                                skip_limit,
                                 &mut next_hash,
                             );
                         }
@@ -2828,6 +2847,13 @@ impl Compressor {
         let mut in_next = self.chunk_start;
         let mut in_base_offset = 0usize;
 
+        let skip_limit = match self.level.effort() {
+            0..=1 => crate::matchfinder::turbo::TURBO_DEFAULT_SKIP_LIMIT,
+            2 => 8,
+            3 => 16,
+            _ => 48,
+        };
+
         // Dictionary warm-up
         if self.chunk_start > 0 && in_next + 4 <= in_end {
             let mut warmup_hash = lz_hash(
@@ -2839,6 +2865,7 @@ impl Compressor {
                 &mut in_base_offset,
                 0,
                 self.chunk_start as u32,
+                skip_limit,
                 &mut warmup_hash,
             );
         }
@@ -2909,6 +2936,7 @@ impl Compressor {
                                 &mut in_base_offset,
                                 in_next + 1,
                                 length - 1,
+                                skip_limit,
                                 &mut next_hash,
                             );
                         }
@@ -4696,11 +4724,12 @@ impl Compressor {
                 // FullOptimal has no dictionary warm-up; only independent
                 // segments (`chunk_start == 0`) reach here.
                 debug_assert_eq!(chunk_start, 0);
-                let iterations = self.full_optimal.as_ref().unwrap().iterations();
+                let cfg = self.full_optimal.as_ref().unwrap().config();
                 full_optimal::compress_full_optimal(
                     &mut os,
                     &input[chunk_start..],
-                    iterations,
+                    cfg,
+                    &self.static_codes,
                     is_last_chunk,
                     ctl,
                 )

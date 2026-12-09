@@ -61,6 +61,12 @@ pub(crate) struct HuffmanScratch {
     nodes: Vec<Node>,
 }
 
+impl Clone for HuffmanScratch {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
 impl HuffmanScratch {
     pub(crate) fn new() -> Self {
         Self {
