@@ -17,9 +17,9 @@ use crate::constants::*;
 use super::bitstream::OutputBitstream;
 use super::block::{
     BlockOutput, DeflateCodes, DeflateFreqs, LENGTH_SLOT, block_cost_best, block_cost_simple,
-    flush_block_best, get_offset_slot, make_huffman_codes_best,
+    block_cost_split, flush_block_best, get_offset_slot, make_huffman_codes_best,
 };
-use super::huffman::{make_huffman_code_optimal, optimize_huffman_for_rle};
+use super::huffman::{make_huffman_lengths_optimal, optimize_huffman_for_rle};
 use super::katajainen::HuffmanScratch;
 use super::sequences::Sequence;
 
@@ -28,14 +28,18 @@ use super::sequences::Sequence;
 const WINDOW_SIZE: usize = 32768;
 const WINDOW_MASK: usize = WINDOW_SIZE - 1;
 const MAX_MATCH: usize = 258;
+const PEAK_ITERATIONS: u64 = 184;
 const MIN_MATCH: usize = 3;
 const MAX_CHAIN_HITS: usize = 8192;
-const CACHE_LENGTH: usize = 8;
+const MIN_CACHE_LENGTH: usize = 8;
+const MAX_CACHE_LENGTH: usize = 96;
+const CACHE_SUBLEN_BYTE_BUDGET: usize = 5 * 1024 * 1024;
 const NUM_LL: usize = 288;
 const NUM_D: usize = 32;
 
 const HASH_SHIFT: u32 = 5;
 const HASH_MASK: u16 = 32767;
+const HASH_TABLE_SIZE: usize = HASH_MASK as usize + 1;
 const HASH_NONE: u16 = u16::MAX;
 
 // ---- ZopfliHash ----
@@ -48,7 +52,7 @@ enum WhichHash {
 
 #[derive(Clone)]
 struct HashChain {
-    head: Box<[u16; 65536]>,
+    head: Box<[u16; HASH_TABLE_SIZE]>,
     prev: Box<[u16; WINDOW_SIZE]>,
     hashval: Box<[u16; WINDOW_SIZE]>,
     val: u16,
@@ -64,7 +68,7 @@ impl HashChain {
             *p = i as u16;
         }
         Self {
-            head: vec![HASH_NONE; 65536]
+            head: vec![HASH_NONE; HASH_TABLE_SIZE]
                 .into_boxed_slice()
                 .try_into()
                 .unwrap_or_else(|_| unreachable!()),
@@ -202,6 +206,7 @@ struct MatchCache {
     length: Vec<u16>,
     dist: Vec<u16>,
     sublen: Vec<u8>,
+    cache_length: usize,
     /// True if all positions have complete sublen data in the cache.
     /// When true, subsequent iterations never need `find_longest_match_loop`
     /// and can safely skip hash chain updates.
@@ -210,10 +215,13 @@ struct MatchCache {
 
 impl MatchCache {
     fn new(blocksize: usize) -> Self {
+        let cache_length = (CACHE_SUBLEN_BYTE_BUDGET / (blocksize.max(1) * 3))
+            .clamp(MIN_CACHE_LENGTH, MAX_CACHE_LENGTH);
         Self {
             length: vec![1; blocksize],
             dist: vec![0; blocksize],
-            sublen: vec![0; CACHE_LENGTH * blocksize * 3],
+            sublen: vec![0; cache_length * blocksize * 3],
+            cache_length,
             sublen_complete: true, // Assumed true until a store_sublen overflows
         }
     }
@@ -223,38 +231,40 @@ impl MatchCache {
     }
 
     fn max_sublen(&self, pos: usize) -> u32 {
-        let start = CACHE_LENGTH * pos * 3;
+        let start = self.cache_length * pos * 3;
         if self.sublen[start + 1] == 0 && self.sublen[start + 2] == 0 {
             return 0;
         }
-        u32::from(self.sublen[start + ((CACHE_LENGTH - 1) * 3)]) + 3
+        u32::from(self.sublen[start + ((self.cache_length - 1) * 3)]) + 3
     }
 
     fn store_sublen(&mut self, sublen: &[u16], pos: usize, length: usize) {
         if length < 3 {
             return;
         }
-        let start = CACHE_LENGTH * pos * 3;
+        let start = self.cache_length * pos * 3;
         let mut i = 3;
         let mut j = 0;
         let mut bestlength = 0;
+        let mut overflow = false;
         while i <= length {
             if i == length || sublen[i] != sublen[i + 1] {
+                if j >= self.cache_length {
+                    overflow = true;
+                    break;
+                }
                 self.sublen[start + (j * 3)] = (i - 3) as u8;
                 self.sublen[start + (j * 3 + 1)] = sublen[i].wrapping_rem(256) as u8;
                 self.sublen[start + (j * 3 + 2)] = (sublen[i] >> 8).wrapping_rem(256) as u8;
                 bestlength = i as u32;
                 j += 1;
-                if j >= CACHE_LENGTH {
-                    break;
-                }
             }
             i += 1;
         }
-        if j < CACHE_LENGTH {
-            self.sublen[start + ((CACHE_LENGTH - 1) * 3)] = (bestlength - 3) as u8;
-        } else {
+        if overflow {
             self.sublen_complete = false;
+        } else {
+            self.sublen[start + ((self.cache_length - 1) * 3)] = (bestlength - 3) as u8;
         }
     }
 
@@ -262,18 +272,14 @@ impl MatchCache {
         if length < 3 {
             return;
         }
-        let start = CACHE_LENGTH * pos * 3;
+        let start = self.cache_length * pos * 3;
         let maxlength = self.max_sublen(pos) as usize;
         let mut prevlength = 0;
-        for j in 0..CACHE_LENGTH {
+        for j in 0..self.cache_length {
             let length = self.sublen[start + (j * 3)] as usize + 3;
             let dist = u16::from(self.sublen[start + (j * 3 + 1)])
                 + 256 * u16::from(self.sublen[start + (j * 3 + 2)]);
-            let mut i = prevlength;
-            while i <= length {
-                sublen[i] = dist;
-                i += 1;
-            }
+            sublen[prevlength..=length].fill(dist);
             if length == maxlength {
                 break;
             }
@@ -903,12 +909,10 @@ impl SymbolStats {
         let d_freqs: Vec<u32> = d_counts.iter().map(|&c| c as u32).collect();
 
         let mut ll_lens = [0u8; NUM_LL];
-        let mut ll_cw = [0u32; NUM_LL];
-        make_huffman_code_optimal(NUM_LL, 15, &ll_freqs, &mut ll_lens, &mut ll_cw, scratch);
+        make_huffman_lengths_optimal(NUM_LL, 15, &ll_freqs, &mut ll_lens, scratch);
 
         let mut d_lens = [0u8; NUM_D];
-        let mut d_cw = [0u32; NUM_D];
-        make_huffman_code_optimal(NUM_D, 15, &d_freqs, &mut d_lens, &mut d_cw, scratch);
+        make_huffman_lengths_optimal(NUM_D, 15, &d_freqs, &mut d_lens, scratch);
 
         for (i, &len) in ll_lens.iter().enumerate() {
             self.ll_symbols[i] = f64::from(len);
@@ -1146,17 +1150,29 @@ fn get_best_lengths(
 
         // Lengths.
         let kend = cmp::min(leng as usize, inend - i);
-        let mincostaddcostj = mincost + f64::from(costs[j]);
-
-        for (k, &sublength) in sublen.iter().enumerate().take(kend + 1).skip(3) {
-            if f64::from(costs[j + k]) <= mincostaddcostj {
-                continue;
-            }
-            let new_cost = cost_model.cost(k, sublength) + f64::from(costs[j]);
-            if new_cost < f64::from(costs[j + k]) {
-                costs[j + k] = new_cost as f32;
-                length_array[j + k] = k as u16;
-                dist_array[j + k] = sublength;
+        if kend >= 3 {
+            let base_cost = f64::from(costs[j]);
+            let minimum = mincost + base_cost;
+            let range = j + 3..j + kend + 1;
+            let lengths = length_array[range.clone()].iter_mut();
+            let distances = dist_array[range.clone()].iter_mut();
+            let destinations = costs[range].iter_mut().zip(lengths).zip(distances);
+            for (offset, (((destination, length), distance), &match_distance)) in
+                destinations.zip(&sublen[3..=kend]).enumerate()
+            {
+                // Calling the cost model is expensive. Skip destinations already
+                // reachable at the lowest possible cost of a match.
+                if f64::from(*destination) <= minimum {
+                    continue;
+                }
+                let match_length = offset + 3;
+                let new_cost = cost_model.cost(match_length, match_distance) + base_cost;
+                debug_assert!(new_cost >= 0.0);
+                if new_cost < f64::from(*destination) {
+                    *destination = new_cost as f32;
+                    *length = match_length as u16;
+                    *distance = match_distance;
+                }
             }
         }
         i += 1;
@@ -1214,6 +1230,7 @@ fn compute_frequencies_from_path(
 struct SplitHistograms {
     /// Litlen symbol for each LZ77 entry.
     ll_sym: Vec<u16>,
+    peak_costs: Option<PeakSplitCosts>,
     /// Offset symbol for each LZ77 entry (0 for literals).
     d_sym: Vec<u16>,
     /// Chunked cumulative litlen histograms. Each chunk of NUM_LL u32 values
@@ -1224,12 +1241,23 @@ struct SplitHistograms {
     d_prefix: Vec<u32>,
 }
 
+struct PeakSplitCosts {
+    byte_positions: Vec<usize>,
+    static_codes: DeflateCodes,
+}
+
 const SPLIT_CHUNK: usize = 64;
 
 impl SplitHistograms {
-    fn build(store: &Lz77Store, stop: Option<&dyn Stop>) -> Result<Self, StopReason> {
+    fn build(store: &Lz77Store, peak: bool, stop: Option<&dyn Stop>) -> Result<Self, StopReason> {
         let n = store.size();
         let mut ll_sym = Vec::with_capacity(n);
+        let mut byte_positions = peak.then(|| {
+            let mut positions = Vec::with_capacity(n + 1);
+            positions.push(0);
+            positions
+        });
+        let mut byte_pos = 0;
         let mut d_sym = Vec::with_capacity(n);
 
         // Sentinel: u16::MAX means "literal, no offset symbol".
@@ -1237,6 +1265,10 @@ impl SplitHistograms {
         for batch in store.litlens.chunks(1 << 18) {
             stop.check()?;
             for &litlen in batch {
+                if let Some(positions) = &mut byte_positions {
+                    byte_pos += litlen.size();
+                    positions.push(byte_pos);
+                }
                 match litlen {
                     LitLen::Literal(lit) => {
                         ll_sym.push(lit);
@@ -1277,8 +1309,18 @@ impl SplitHistograms {
             d_prefix[offset_d..offset_d + NUM_D].copy_from_slice(&d_running);
         }
 
+        let peak_costs = byte_positions.map(|byte_positions| {
+            let mut static_freqs = DeflateFreqs::default();
+            let mut static_codes = DeflateCodes::default();
+            super::block::init_static_codes(&mut static_freqs, &mut static_codes);
+            PeakSplitCosts {
+                byte_positions,
+                static_codes,
+            }
+        });
         Ok(Self {
             ll_sym,
+            peak_costs,
             d_sym,
             ll_prefix,
             d_prefix,
@@ -1347,7 +1389,22 @@ impl SplitHistograms {
         scratch: &mut HuffmanScratch,
     ) -> f64 {
         self.histogram(lstart, lend, freqs);
-        f64::from(block_cost_simple(freqs, scratch))
+        let Some(peak) = &self.peak_costs else {
+            return f64::from(block_cost_simple(freqs, scratch));
+        };
+        let bytes = peak.byte_positions[lend] - peak.byte_positions[lstart];
+        let stored = bytes as u64 * 8 + bytes.div_ceil(65535).max(1) as u64 * 40;
+        let fixed = 3 + super::block::block_symbol_cost(
+            freqs,
+            &peak.static_codes.lens_litlen,
+            &peak.static_codes.lens_offset,
+        );
+        let upper = u64::from(fixed).min(stored) as u32;
+        // Tiny fixed/stored blocks cannot be beaten by even a minimal dynamic header.
+        if upper <= 29 {
+            return f64::from(upper);
+        }
+        f64::from(upper.min(block_cost_split(freqs, scratch)))
     }
 }
 
@@ -1355,9 +1412,11 @@ fn find_minimum<F: FnMut(usize) -> f64>(
     mut f: F,
     start: usize,
     end: usize,
+    peak: bool,
     stop: Option<&dyn Stop>,
 ) -> Result<(usize, f64), StopReason> {
-    if end - start < 1024 {
+    let exhaustive_limit = if peak { 48 } else { 10 };
+    if end - start < exhaustive_limit {
         let mut best = f64::INFINITY;
         let mut result = start;
         for (n, i) in (start..end).enumerate() {
@@ -1380,7 +1439,7 @@ fn find_minimum<F: FnMut(usize) -> f64>(
         let mut lastbest = f64::INFINITY;
         let mut pos = start;
 
-        while end - start > NUM {
+        while end - start > NUM && (!peak || end - start >= exhaustive_limit) {
             let mut besti = 0;
             let mut best = f64::INFINITY;
             let multiplier = (end - start) / (NUM + 1);
@@ -1403,6 +1462,19 @@ fn find_minimum<F: FnMut(usize) -> f64>(
             pos = p[besti];
             lastbest = best;
         }
+        if !peak || end - start >= exhaustive_limit {
+            return Ok((pos, lastbest));
+        }
+        for (n, i) in (start..end).enumerate() {
+            if n & 31 == 0 {
+                stop.check()?;
+            }
+            let cost = f(i);
+            if cost < lastbest {
+                pos = i;
+                lastbest = cost;
+            }
+        }
         Ok((pos, lastbest))
     }
 }
@@ -1411,6 +1483,7 @@ fn blocksplit_lz77(
     lz77: &Lz77Store,
     maxblocks: u16,
     splitpoints: &mut Vec<usize>,
+    peak: bool,
     stop: Option<&dyn Stop>,
 ) -> Result<(), StopReason> {
     if lz77.size() < 10 {
@@ -1419,7 +1492,7 @@ fn blocksplit_lz77(
 
     // Precompute symbol arrays and chunked prefix histograms for O(CHUNK) range queries.
     // On a deadline: no splits (one block is a valid encoding).
-    let Some(histograms) = soft(SplitHistograms::build(lz77, stop))? else {
+    let Some(histograms) = soft(SplitHistograms::build(lz77, peak, stop))? else {
         return Ok(());
     };
     let mut freqs = DeflateFreqs::default();
@@ -1442,6 +1515,7 @@ fn blocksplit_lz77(
             },
             lstart + 1,
             lend,
+            peak,
             stop,
         ))?
         else {
@@ -1489,15 +1563,16 @@ fn blocksplit(
     inend: usize,
     maxblocks: u16,
     splitpoints: &mut Vec<usize>,
+    peak: bool,
     stop: Option<&dyn enough::Stop>,
-) -> Result<(), enough::StopReason> {
+) -> Result<(Lz77Store, Vec<usize>), enough::StopReason> {
     splitpoints.clear();
     let mut store = Lz77Store::with_capacity(inend - instart);
     store.greedy(in_data, instart, inend, stop)?;
 
     let mut lz77splitpoints = Vec::with_capacity(maxblocks as usize);
     // Only cancellation errors; a deadline returns the splits found so far.
-    blocksplit_lz77(&store, maxblocks, &mut lz77splitpoints, stop)?;
+    blocksplit_lz77(&store, maxblocks, &mut lz77splitpoints, peak, stop)?;
 
     let nlz77points = lz77splitpoints.len();
     let mut pos = instart;
@@ -1513,7 +1588,7 @@ fn blocksplit(
             pos += length;
         }
     }
-    Ok(())
+    Ok((store, lz77splitpoints))
 }
 
 // ---- Squeeze Loop ----
@@ -1523,6 +1598,7 @@ fn lz77_optimal(
     instart: usize,
     inend: usize,
     iterations: u64,
+    seed: Option<&Lz77Store>,
     stop: Option<&dyn enough::Stop>,
 ) -> Result<Lz77Store, CompressionError> {
     let blocksize = inend - instart;
@@ -1532,12 +1608,23 @@ fn lz77_optimal(
     let mut huff_scratch = HuffmanScratch::new();
 
     // Initial greedy seed
-    currentstore
-        .greedy(in_data, instart, inend, stop)
-        .map_err(CompressionError::Stopped)?;
+    if let Some(seed) = seed {
+        currentstore.clone_from(seed);
+    } else {
+        currentstore
+            .greedy(in_data, instart, inend, stop)
+            .map_err(CompressionError::Stopped)?;
+    }
     let mut stats = SymbolStats::default();
     stats.get_statistics(&currentstore);
     outputstore.clone_from(&currentstore);
+
+    let parse_cost: fn(&DeflateFreqs, &mut HuffmanScratch) -> u32 = if iterations >= PEAK_ITERATIONS
+    {
+        block_cost_best
+    } else {
+        block_cost_simple
+    };
 
     let mut bestcost = {
         let mut freqs = DeflateFreqs::default();
@@ -1551,7 +1638,7 @@ fn lz77_optimal(
             }
         }
         freqs.litlen[256] += 1;
-        f64::from(block_cost_best(&freqs, &mut huff_scratch))
+        f64::from(parse_cost(&freqs, &mut huff_scratch))
     };
 
     let mut h = ZopfliHash::new();
@@ -1573,12 +1660,12 @@ fn lz77_optimal(
     let mut checkpoint: Option<SymbolStats> = None;
 
     let mut current_iteration: u64 = 0;
-    // Don't exit early due to stagnation — always run all requested iterations.
-    // Diversification + checkpoint/restore handles stagnation recovery.
-    // This matches zenzop's default of iterations_without_improvement = u64::MAX.
-    let max_iterations_without_improvement = u64::MAX;
+    // Longer schedules run every requested iteration. The shortest schedule may
+    // finish early after sustained stagnation, but never before half of it is complete.
+    let max_iterations_without_improvement = if iterations <= 15 { 6 } else { u64::MAX };
 
     let mut iterations_without_improvement: u64 = 0;
+    let mut finish_requested = false;
 
     loop {
         // Check cooperative cancellation
@@ -1619,7 +1706,7 @@ fn lz77_optimal(
         }
         trace(inend - instart, &length_array, &dist_array, &mut path_buf);
         let freqs = compute_frequencies_from_path(in_data, instart, &path_buf);
-        let cost = f64::from(block_cost_best(&freqs, &mut huff_scratch));
+        let cost = f64::from(parse_cost(&freqs, &mut huff_scratch));
 
         if cost < bestcost {
             iterations_without_improvement = 0;
@@ -1637,43 +1724,72 @@ fn lz77_optimal(
             }
         } else {
             iterations_without_improvement += 1;
-            if iterations_without_improvement >= max_iterations_without_improvement {
-                break;
+            let completed_iterations = current_iteration + 1;
+            if iterations_without_improvement >= max_iterations_without_improvement
+                && completed_iterations >= iterations.div_ceil(2)
+            {
+                finish_requested = true;
             }
         }
 
         current_iteration += 1;
-        if current_iteration >= iterations {
+        if current_iteration >= iterations || finish_requested {
             // Ultra post-processing pass
             if current_iteration > 4 {
-                let mut ultra_stats = SymbolStats::default();
-                ultra_stats.calculate_huffman_costs(&beststats, &mut huff_scratch);
-                let cost_model = CostModel::from_stats(&ultra_stats);
-                let ultra_skip_hash = lmc.is_sublen_complete();
-                // Final pass; a deadline skips it.
-                if soft(get_best_lengths(
-                    &mut lmc,
-                    in_data,
-                    instart,
-                    inend,
-                    &cost_model,
-                    &mut h,
-                    &mut costs,
-                    &mut length_array,
-                    &mut dist_array,
-                    &mut sublen,
-                    ultra_skip_hash,
-                    stop,
-                ))?
-                .is_some()
-                    && soft(stop.check())?.is_some()
+                // Try the previous model first, then fit to the selected parse.
+                for from_parse in [false, true]
+                    .into_iter()
+                    .take(1 + usize::from(iterations >= PEAK_ITERATIONS))
                 {
-                    trace(inend - instart, &length_array, &dist_array, &mut path_buf);
-                    let ultra_freqs = compute_frequencies_from_path(in_data, instart, &path_buf);
-                    let ultra_cost = f64::from(block_cost_best(&ultra_freqs, &mut huff_scratch));
-                    if ultra_cost < bestcost {
-                        outputstore.reset();
-                        outputstore.store_from_path(in_data, instart, &path_buf);
+                    let mut ultra_stats = SymbolStats::default();
+                    let mut parse_stats = SymbolStats::default();
+                    let model = if from_parse {
+                        parse_stats.get_statistics(&outputstore);
+                        &parse_stats
+                    } else {
+                        &beststats
+                    };
+                    ultra_stats.calculate_huffman_costs(model, &mut huff_scratch);
+                    if from_parse {
+                        for cost in ultra_stats
+                            .ll_symbols
+                            .iter_mut()
+                            .chain(&mut ultra_stats.d_symbols)
+                        {
+                            if *cost == 0.0 {
+                                *cost = 15.0;
+                            }
+                        }
+                    }
+                    let cost_model = CostModel::from_stats(&ultra_stats);
+                    let ultra_skip_hash = lmc.is_sublen_complete();
+                    // Final pass; a deadline skips it.
+                    if soft(get_best_lengths(
+                        &mut lmc,
+                        in_data,
+                        instart,
+                        inend,
+                        &cost_model,
+                        &mut h,
+                        &mut costs,
+                        &mut length_array,
+                        &mut dist_array,
+                        &mut sublen,
+                        ultra_skip_hash,
+                        stop,
+                    ))?
+                    .is_some()
+                        && soft(stop.check())?.is_some()
+                    {
+                        trace(inend - instart, &length_array, &dist_array, &mut path_buf);
+                        let ultra_freqs =
+                            compute_frequencies_from_path(in_data, instart, &path_buf);
+                        let ultra_cost = f64::from(parse_cost(&ultra_freqs, &mut huff_scratch));
+                        if ultra_cost < bestcost {
+                            outputstore.reset();
+                            outputstore.store_from_path(in_data, instart, &path_buf);
+                            bestcost = ultra_cost;
+                        }
                     }
                 }
             }
@@ -1763,13 +1879,15 @@ pub(crate) fn compress_full_optimal(
 
     // Phase 1: Initial byte-based block splitting
     let maxblocks = 15u16;
+    let peak = iterations >= PEAK_ITERATIONS;
     let mut byte_splitpoints = Vec::new();
-    blocksplit(
+    let (seed_store, seed_lz_splitpoints) = blocksplit(
         input,
         0,
         input.len(),
         maxblocks,
         &mut byte_splitpoints,
+        peak,
         stop,
     )
     .map_err(CompressionError::Stopped)?;
@@ -1782,15 +1900,24 @@ pub(crate) fn compress_full_optimal(
     }
     boundaries.push(input.len());
 
+    let mut seed_lz_boundaries = Vec::with_capacity(seed_lz_splitpoints.len() + 2);
+    seed_lz_boundaries.push(0usize);
+    seed_lz_boundaries.extend(seed_lz_splitpoints);
+    seed_lz_boundaries.push(seed_store.size());
+
     // Phase 2: LZ77-optimize each block and concatenate
     let mut combined_lz77 = Lz77Store::with_capacity(input.len());
     let mut lz77_splitpoints = Vec::with_capacity(byte_splitpoints.len());
 
-    for window in boundaries.windows(2) {
+    for (block_index, window) in boundaries.windows(2).enumerate() {
         let block_start = window[0];
         let block_end = window[1];
+        let seed = seed_store.sub_store(
+            seed_lz_boundaries[block_index],
+            seed_lz_boundaries[block_index + 1],
+        );
 
-        let store = lz77_optimal(input, block_start, block_end, iterations, stop)?;
+        let store = lz77_optimal(input, block_start, block_end, iterations, Some(&seed), stop)?;
 
         // Append to combined store
         for &litlen in &store.litlens {
@@ -1805,10 +1932,10 @@ pub(crate) fn compress_full_optimal(
 
     // Phase 3: Second block split attempt on the LZ77 data (matches zenzop)
     let npoints = byte_splitpoints.len();
-    if npoints > 1 {
+    if npoints > 1 || peak {
         let mut splitpoints2 = Vec::with_capacity(npoints);
         // Only cancellation errors; a deadline returns the splits found so far.
-        blocksplit_lz77(&combined_lz77, maxblocks, &mut splitpoints2, stop)?;
+        blocksplit_lz77(&combined_lz77, maxblocks, &mut splitpoints2, peak, stop)?;
 
         // Compare costs of both splits
         let mut scratch = HuffmanScratch::new();
@@ -1817,12 +1944,14 @@ pub(crate) fn compress_full_optimal(
             &combined_lz77,
             &lz77_splitpoints,
             &mut scratch,
+            peak,
             stop,
         ))?;
         let cost2 = soft(calculate_split_cost(
             &combined_lz77,
             &splitpoints2,
             &mut scratch,
+            peak,
             stop,
         ))?;
         if let (Some(cost1), Some(cost2)) = (cost1, cost2)
@@ -1863,17 +1992,30 @@ fn calculate_split_cost(
     lz77: &Lz77Store,
     splitpoints: &[usize],
     scratch: &mut HuffmanScratch,
+    peak: bool,
     stop: Option<&dyn Stop>,
 ) -> Result<f64, StopReason> {
-    let histograms = SplitHistograms::build(lz77, stop)?;
+    let histograms = SplitHistograms::build(lz77, peak, stop)?;
     let mut freqs = DeflateFreqs::default();
+    let mut block_cost = |start, end| {
+        let Some(peak) = &histograms.peak_costs else {
+            return histograms.block_cost(start, end, &mut freqs, scratch);
+        };
+        histograms.histogram(start, end, &mut freqs);
+        let fixed = 3 + super::block::block_symbol_cost(
+            &freqs,
+            &peak.static_codes.lens_litlen,
+            &peak.static_codes.lens_offset,
+        );
+        f64::from(fixed.min(block_cost_best(&freqs, scratch)))
+    };
     let mut cost = 0.0;
     let mut last = 0;
     for &sp in splitpoints {
-        cost += histograms.block_cost(last, sp, &mut freqs, scratch);
+        cost += block_cost(last, sp);
         last = sp;
     }
-    cost += histograms.block_cost(last, lz77.size(), &mut freqs, scratch);
+    cost += block_cost(last, lz77.size());
     Ok(cost)
 }
 
@@ -2066,6 +2208,40 @@ mod tests {
         assert_eq!(round, input, "roundtrip bytes differ");
     }
 
+    fn sublen_with_run_ends(ends: &[usize]) -> [u16; super::MAX_MATCH + 1] {
+        let mut sublen = [1u16; super::MAX_MATCH + 1];
+        let mut start = 3;
+        for (index, &end) in ends.iter().enumerate() {
+            let dist = (index + 1) as u16;
+            for item in sublen.iter_mut().take(end + 1).skip(start) {
+                *item = dist;
+            }
+            start = end + 1;
+        }
+        sublen
+    }
+
+    #[test]
+    fn match_cache_accepts_exactly_full_sublen_entries() {
+        let mut cache = super::MatchCache::new(1);
+        let entries = cache.cache_length;
+        let length = 4 + 2 * entries;
+        let mut ends: Vec<usize> = (0..entries - 1).map(|i| 4 + 2 * i).collect();
+        ends.push(length);
+        let full = sublen_with_run_ends(&ends);
+        cache.store_sublen(&full, 0, length);
+        assert!(cache.is_sublen_complete());
+        assert_eq!(cache.max_sublen(0), length as u32);
+
+        let mut overflow_ends: Vec<usize> = (0..entries - 1).map(|i| 4 + 2 * i).collect();
+        overflow_ends.push(length - 1);
+        overflow_ends.push(length);
+        let overflowing = sublen_with_run_ends(&overflow_ends);
+        let mut cache = super::MatchCache::new(1);
+        cache.store_sublen(&overflowing, 0, length);
+        assert!(!cache.is_sublen_complete());
+    }
+
     /// The no_std series impl must agree with std's f64::log2 to well below
     /// the precision that could flip a cost-model comparison.
     #[test]
@@ -2158,7 +2334,7 @@ mod tests {
     fn lz77_optimal_polls_inside_dp_pass() {
         let data: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
         let stop = FailAfter::new(60, enough::StopReason::Cancelled);
-        let res = super::lz77_optimal(&data, 0, data.len(), 8, Some(&stop));
+        let res = super::lz77_optimal(&data, 0, data.len(), 8, None, Some(&stop));
         assert!(
             matches!(
                 res,
@@ -2177,7 +2353,7 @@ mod tests {
     fn lz77_optimal_timeout_returns_covering_store() {
         let data: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
         let stop = FailAfter::new(40, enough::StopReason::TimedOut);
-        let store = super::lz77_optimal(&data, 0, data.len(), 8, Some(&stop))
+        let store = super::lz77_optimal(&data, 0, data.len(), 8, None, Some(&stop))
             .expect("timeout must return best-so-far");
         let covered: usize = store.litlens.iter().map(|ll| ll.size()).sum();
         assert_eq!(covered, data.len(), "best-so-far store has gaps");

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Reduce full-optimal encode time in the match-cost loop and Huffman header
+  search while preserving parse costs and tie order.
+- At maximum effort, compare fixed, stored, and dynamic blocks during the
+  split search. Check more block layouts after parsing and try a final cost
+  model fitted to the best parse's symbol counts.
+
 ### QUEUED BREAKING CHANGES
 
 (none)

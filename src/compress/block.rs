@@ -9,8 +9,8 @@ use crate::constants::*;
 
 use super::bitstream::{BITBUF_NBITS, OutputBitstream, can_buffer};
 use super::huffman::{
-    make_huffman_code, make_huffman_code_optimal, optimize_huffman_for_rle,
-    optimize_huffman_for_rle_zop,
+    make_huffman_code, make_huffman_code_optimal, make_huffman_lengths_optimal,
+    optimize_huffman_for_rle, optimize_huffman_for_rle_zop,
 };
 use super::katajainen::HuffmanScratch;
 use super::near_optimal::{OPTIMUM_LEN_MASK, OPTIMUM_OFFSET_SHIFT};
@@ -191,6 +191,15 @@ pub(crate) fn block_symbol_cost(
 ///
 /// This is the cost of encoding the Huffman tree itself in the dynamic block header.
 fn tree_header_cost(lens_litlen: &[u8], lens_offset: &[u8], scratch: &mut HuffmanScratch) -> u32 {
+    tree_header_cost_with_flags(lens_litlen, lens_offset, scratch, true)
+}
+
+fn tree_header_cost_with_flags(
+    lens_litlen: &[u8],
+    lens_offset: &[u8],
+    scratch: &mut HuffmanScratch,
+    exhaustive: bool,
+) -> u32 {
     let mut num_litlen_syms = DEFLATE_NUM_LITLEN_SYMS as usize;
     while num_litlen_syms > 257 && lens_litlen[num_litlen_syms - 1] == 0 {
         num_litlen_syms -= 1;
@@ -206,9 +215,12 @@ fn tree_header_cost(lens_litlen: &[u8], lens_offset: &[u8], scratch: &mut Huffma
     combined_lens[num_litlen_syms..num_litlen_syms + num_offset_syms]
         .copy_from_slice(&lens_offset[..num_offset_syms]);
 
-    // Use the best precode encoding for header cost
-    let best = compute_precode_items_best(&combined_lens[..total_lens], scratch);
-    best.cost
+    let lens = &combined_lens[..total_lens];
+    if exhaustive {
+        compute_precode_items_best(lens, scratch).cost
+    } else {
+        compute_precode_cost(lens, PrecodeFlags::DEFAULT, scratch)
+    }
 }
 
 /// Write a dynamic-Huffman block header for `codes`, everything after the
@@ -437,41 +449,71 @@ pub(crate) fn make_huffman_codes_best(orig_freqs: &DeflateFreqs, codes: &mut Def
     *codes = best_codes;
 }
 
-/// Lightweight block cost estimate for block splitting.
+/// Lightweight block cost estimate for block splitting and non-peak parse comparison.
 ///
-/// Single-strategy evaluation: Brotli-RLE + max_bits=15. Much cheaper than
-/// `block_cost_best` (1 evaluation vs 5-8), sufficient for finding good split
-/// points where relative cost comparison matters more than absolute accuracy.
+/// Single-strategy raw-frequency evaluation at max_bits=15. Much cheaper than
+/// `block_cost_best` (1 evaluation vs 5-8), sufficient where relative cost
+/// comparison matters more than exact final-encoding strategy selection.
 pub(crate) fn block_cost_simple(orig_freqs: &DeflateFreqs, scratch: &mut HuffmanScratch) -> u32 {
-    let mut litlen_freqs = orig_freqs.litlen;
-    let mut offset_freqs = orig_freqs.offset;
-    optimize_huffman_for_rle(&mut litlen_freqs);
-    optimize_huffman_for_rle(&mut offset_freqs);
-
     let mut ll_lens = [0u8; DEFLATE_NUM_LITLEN_SYMS as usize];
-    let mut ll_cw = [0u32; DEFLATE_NUM_LITLEN_SYMS as usize];
-    make_huffman_code_optimal(
+    make_huffman_lengths_optimal(
         DEFLATE_NUM_LITLEN_SYMS as usize,
         DEFLATE_MAX_LITLEN_CODEWORD_LEN,
-        &litlen_freqs,
+        &orig_freqs.litlen,
         &mut ll_lens,
-        &mut ll_cw,
         scratch,
     );
     let mut off_lens = [0u8; DEFLATE_NUM_OFFSET_SYMS as usize];
-    let mut off_cw = [0u32; DEFLATE_NUM_OFFSET_SYMS as usize];
-    make_huffman_code_optimal(
+    make_huffman_lengths_optimal(
         DEFLATE_NUM_OFFSET_SYMS as usize,
         DEFLATE_MAX_OFFSET_CODEWORD_LEN,
-        &offset_freqs,
+        &orig_freqs.offset,
         &mut off_lens,
-        &mut off_cw,
         scratch,
     );
 
     let data_cost = block_symbol_cost(orig_freqs, &ll_lens, &off_lens);
     let header_cost = tree_header_cost(&ll_lens, &off_lens, scratch);
     3 + data_cost + header_cost
+}
+
+/// Estimate the better dynamic tree for a peak-effort split probe.
+pub(crate) fn block_cost_split(orig_freqs: &DeflateFreqs, scratch: &mut HuffmanScratch) -> u32 {
+    let mut smoothed = orig_freqs.clone();
+    optimize_huffman_for_rle_zop(&mut smoothed.litlen);
+    optimize_huffman_for_rle_zop(&mut smoothed.offset);
+    let mut codes = DeflateCodes::default();
+    let mut best = u32::MAX;
+    for freqs in [orig_freqs, &smoothed] {
+        make_huffman_lengths_optimal(
+            DEFLATE_NUM_LITLEN_SYMS as usize,
+            DEFLATE_MAX_LITLEN_CODEWORD_LEN,
+            &freqs.litlen,
+            &mut codes.lens_litlen,
+            scratch,
+        );
+        make_huffman_lengths_optimal(
+            DEFLATE_NUM_OFFSET_SYMS as usize,
+            DEFLATE_MAX_OFFSET_CODEWORD_LEN,
+            &freqs.offset,
+            &mut codes.lens_offset,
+            scratch,
+        );
+        let data_cost = block_symbol_cost(orig_freqs, &codes.lens_litlen, &codes.lens_offset);
+        // The header has 14 fixed bits and at least four three-bit precode lengths.
+        if 3 + data_cost + 26 < best {
+            best = best.min(
+                3 + data_cost
+                    + tree_header_cost_with_flags(
+                        &codes.lens_litlen,
+                        &codes.lens_offset,
+                        scratch,
+                        false,
+                    ),
+            );
+        }
+    }
+    best
 }
 
 /// Compute the minimum encoding cost (data + tree header, in bits) for given frequencies
@@ -488,23 +530,19 @@ pub(crate) fn block_cost_best(orig_freqs: &DeflateFreqs, scratch: &mut HuffmanSc
                         max_offset_bits: u32|
      -> u32 {
         let mut ll_lens = [0u8; DEFLATE_NUM_LITLEN_SYMS as usize];
-        let mut ll_cw = [0u32; DEFLATE_NUM_LITLEN_SYMS as usize];
-        make_huffman_code_optimal(
+        make_huffman_lengths_optimal(
             DEFLATE_NUM_LITLEN_SYMS as usize,
             max_litlen_bits,
             litlen_freqs,
             &mut ll_lens,
-            &mut ll_cw,
             scratch,
         );
         let mut off_lens = [0u8; DEFLATE_NUM_OFFSET_SYMS as usize];
-        let mut off_cw = [0u32; DEFLATE_NUM_OFFSET_SYMS as usize];
-        make_huffman_code_optimal(
+        make_huffman_lengths_optimal(
             DEFLATE_NUM_OFFSET_SYMS as usize,
             max_offset_bits,
             offset_freqs,
             &mut off_lens,
-            &mut off_cw,
             scratch,
         );
 
@@ -767,17 +805,13 @@ fn compute_precode_cost(lens: &[u8], flags: PrecodeFlags, scratch: &mut HuffmanS
 
     // Build precode Huffman code for this combination
     let mut precode_lens = [0u8; DEFLATE_NUM_PRECODE_SYMS as usize];
-    let mut precode_codewords = [0u32; DEFLATE_NUM_PRECODE_SYMS as usize];
-    make_huffman_code_optimal(
+    make_huffman_lengths_optimal(
         DEFLATE_NUM_PRECODE_SYMS as usize,
         DEFLATE_MAX_PRE_CODEWORD_LEN,
         &precode_freqs,
         &mut precode_lens,
-        &mut precode_codewords,
         scratch,
     );
-    let _ = precode_codewords;
-
     // Count how many precode lengths to output (min 4)
     let mut num_explicit_lens = DEFLATE_NUM_PRECODE_SYMS as usize;
     while num_explicit_lens > 4
@@ -792,6 +826,84 @@ fn compute_precode_cost(lens: &[u8], flags: PrecodeFlags, scratch: &mut HuffmanS
         cost += precode_freqs[sym] * (precode_lens[sym] as u32 + EXTRA_PRECODE_BITS[sym] as u32);
     }
 
+    cost
+}
+
+/// Accumulate precode symbol frequencies for one run of identical lengths.
+fn add_precode_run_freqs(
+    len: u8,
+    run_len: usize,
+    flags: PrecodeFlags,
+    precode_freqs: &mut [u32; DEFLATE_NUM_PRECODE_SYMS as usize],
+) {
+    let mut remaining = run_len;
+    if len == 0 {
+        if flags.use_18 {
+            while remaining >= 11 {
+                let take = remaining.min(138);
+                precode_freqs[18] += 1;
+                remaining -= take;
+            }
+        }
+        if flags.use_17 {
+            while remaining >= 3 {
+                let take = remaining.min(10);
+                precode_freqs[17] += 1;
+                remaining -= take;
+            }
+        }
+    } else if flags.use_16 {
+        if (flags.fuse_7 && run_len == 7) || (flags.fuse_8 && run_len == 8) {
+            precode_freqs[len as usize] += 1;
+            precode_freqs[16] += 2;
+            remaining = 0;
+        } else if run_len >= 4 {
+            precode_freqs[len as usize] += 1;
+            remaining -= 1;
+            while remaining >= 3 {
+                let take = remaining.min(6);
+                precode_freqs[16] += 1;
+                remaining -= take;
+            }
+        }
+    }
+    if remaining != 0 {
+        precode_freqs[len as usize] += remaining as u32;
+    }
+}
+
+/// Precode cost from pre-split length runs. This is the frequency-only form of
+/// `compute_precode_items_flagged`; item bits are not needed for cost selection.
+fn compute_precode_cost_runs(
+    runs: &[(u8, usize)],
+    flags: PrecodeFlags,
+    scratch: &mut HuffmanScratch,
+) -> u32 {
+    let mut precode_freqs = [0u32; DEFLATE_NUM_PRECODE_SYMS as usize];
+    for &(len, run_len) in runs {
+        add_precode_run_freqs(len, run_len, flags, &mut precode_freqs);
+    }
+
+    let mut precode_lens = [0u8; DEFLATE_NUM_PRECODE_SYMS as usize];
+    make_huffman_lengths_optimal(
+        DEFLATE_NUM_PRECODE_SYMS as usize,
+        DEFLATE_MAX_PRE_CODEWORD_LEN,
+        &precode_freqs,
+        &mut precode_lens,
+        scratch,
+    );
+
+    let mut num_explicit_lens = DEFLATE_NUM_PRECODE_SYMS as usize;
+    while num_explicit_lens > 4
+        && precode_lens[DEFLATE_PRECODE_LENS_PERMUTATION[num_explicit_lens - 1] as usize] == 0
+    {
+        num_explicit_lens -= 1;
+    }
+
+    let mut cost = 14u32 + 3 * num_explicit_lens as u32;
+    for sym in 0..DEFLATE_NUM_PRECODE_SYMS as usize {
+        cost += precode_freqs[sym] * (precode_lens[sym] as u32 + EXTRA_PRECODE_BITS[sym] as u32);
+    }
     cost
 }
 
@@ -817,13 +929,52 @@ pub(crate) fn compute_precode_items_best(
     let mut best_cost = u32::MAX;
     let mut best_flags = PrecodeFlags::DEFAULT;
 
-    // Search all 32 combinations, skip invalid ones
+    // Disabling an inapplicable flag yields identical items. Keep the
+    // first equivalent combination so cost ties select the same encoding.
+    let mut useful = 0;
+    let mut start = 0;
+    while start < lens.len() {
+        let len = lens[start];
+        let mut end = start + 1;
+        while end < lens.len() && lens[end] == len {
+            end += 1;
+        }
+        let run = end - start;
+        if len == 0 {
+            useful |= u8::from(run >= 3) << 1;
+            useful |= u8::from(run >= 11) << 2;
+        } else {
+            useful |= u8::from(run >= 4);
+            useful |= u8::from(run == 7) << 3;
+            useful |= u8::from(run == 8) << 4;
+        }
+        start = end;
+    }
+
+    let mut runs =
+        [(0u8, 0usize); DEFLATE_NUM_LITLEN_SYMS as usize + DEFLATE_NUM_OFFSET_SYMS as usize];
+    let mut num_runs = 0;
+    let mut run_start = 0;
+    while run_start < lens.len() {
+        let mut run_end = run_start + 1;
+        while run_end < lens.len() && lens[run_end] == lens[run_start] {
+            run_end += 1;
+        }
+        runs[num_runs] = (lens[run_start], run_end - run_start);
+        num_runs += 1;
+        run_start = run_end;
+    }
+    let runs = &runs[..num_runs];
+
     for bits in 0..32u8 {
+        if bits & !useful != 0 {
+            continue;
+        }
         let flags = PrecodeFlags::from_bits(bits);
         if !flags.is_valid() {
             continue;
         }
-        let cost = compute_precode_cost(lens, flags, scratch);
+        let cost = compute_precode_cost_runs(runs, flags, scratch);
         if cost < best_cost {
             best_cost = cost;
             best_flags = flags;
@@ -1443,6 +1594,49 @@ pub(crate) fn finish_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn precode_run_frequencies_match_item_encoder() {
+        let zero_runs = [1usize, 2, 3, 10, 11, 20, 138];
+        let nonzero_runs = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let mut lens = Vec::new();
+        for (i, &nonzero) in nonzero_runs.iter().enumerate() {
+            if let Some(&zeros) = zero_runs.get(i) {
+                lens.extend(core::iter::repeat_n(0, zeros));
+            }
+            let value = (i % 2) as u8 + 1;
+            lens.extend(core::iter::repeat_n(value, nonzero));
+        }
+        assert!(lens.len() <= 318);
+
+        let mut runs = Vec::new();
+        let mut start = 0;
+        while start < lens.len() {
+            let mut end = start + 1;
+            while end < lens.len() && lens[end] == lens[start] {
+                end += 1;
+            }
+            runs.push((lens[start], end - start));
+            start = end;
+        }
+
+        for bits in 0..32u8 {
+            let flags = PrecodeFlags::from_bits(bits);
+            if !flags.is_valid() {
+                continue;
+            }
+            let mut expected = [0u32; DEFLATE_NUM_PRECODE_SYMS as usize];
+            let mut items =
+                [0u32; DEFLATE_NUM_LITLEN_SYMS as usize + DEFLATE_NUM_OFFSET_SYMS as usize];
+            compute_precode_items_flagged(&lens, &mut expected, &mut items, flags);
+
+            let mut actual = [0u32; DEFLATE_NUM_PRECODE_SYMS as usize];
+            for &(len, run_len) in &runs {
+                add_precode_run_freqs(len, run_len, flags, &mut actual);
+            }
+            assert_eq!(actual, expected, "flag bits {bits}");
+        }
+    }
 
     /// A dynamic header whose code lengths need all 19 precode symbols (the
     /// longest precode length list: the case that overflowed the 63-bit bit

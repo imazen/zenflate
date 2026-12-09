@@ -362,15 +362,14 @@ pub(crate) fn canonical_codewords(
 /// Build an optimal length-limited canonical Huffman code using Katajainen's
 /// bounded package merge algorithm.
 ///
-/// Given symbol frequencies, produces codewords and codeword lengths that are
-/// provably optimal (minimum weighted path length) subject to the max length constraint.
+/// Given symbol frequencies, produces codeword lengths that are provably
+/// optimal (minimum weighted path length) subject to the max length constraint.
 /// Uses `scratch` to avoid repeated allocations.
-pub(crate) fn make_huffman_code_optimal(
+pub(crate) fn make_huffman_lengths_optimal(
     num_syms: usize,
     max_codeword_len: u32,
     freqs: &[u32],
     lens: &mut [u8],
-    codewords: &mut [u32],
     scratch: &mut super::katajainen::HuffmanScratch,
 ) {
     // Compute optimal code lengths via bounded package merge.
@@ -393,22 +392,26 @@ pub(crate) fn make_huffman_code_optimal(
         };
         let nonzero_idx = if sym != 0 { sym } else { 1 };
 
-        // Zero everything first
-        for cw in codewords[..num_syms].iter_mut() {
-            *cw = 0;
-        }
         for l in lens[..num_syms].iter_mut() {
             *l = 0;
         }
-
-        codewords[0] = 0;
         lens[0] = 1;
-        codewords[nonzero_idx] = 1;
         lens[nonzero_idx] = 1;
-        return;
     }
+}
 
-    // Generate canonical codewords from the optimal lengths.
+pub(crate) fn make_huffman_code_optimal(
+    num_syms: usize,
+    max_codeword_len: u32,
+    freqs: &[u32],
+    lens: &mut [u8],
+    codewords: &mut [u32],
+    scratch: &mut super::katajainen::HuffmanScratch,
+) {
+    make_huffman_lengths_optimal(num_syms, max_codeword_len, freqs, lens, scratch);
+
+    // Generate canonical codewords from the optimal lengths. This also produces
+    // the same two one-bit codewords as the former 0-1-symbol special case.
     canonical_codewords(num_syms, lens, codewords, max_codeword_len);
 }
 
