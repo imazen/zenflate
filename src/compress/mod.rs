@@ -1004,7 +1004,7 @@ impl Compressor {
     ///
     /// When set, each call to [`deflate_compress`](Self::deflate_compress),
     /// [`zlib_compress`](Self::zlib_compress), [`gzip_compress`](Self::gzip_compress),
-    /// [`gzip_compress_parallel`](Self::gzip_compress_parallel), or their
+    /// `gzip_compress_parallel`, or their
     /// `*_with_pulse` counterparts starts a fresh timer. If the budget expires
     /// before full effort finishes, the compressor emits the best complete
     /// stream built so far (fitting within the documented compress bound and
@@ -1478,16 +1478,7 @@ impl Compressor {
         const WINDOW: usize = 32 * 1024;
         let stop = (&stop as &dyn enough::Stop).live();
         let from = data_start.saturating_sub(WINDOW);
-        if self.level.strategy() == InternalStrategy::FullOptimal {
-            return self.deflate_compress_chunk_with_budget(
-                &input[data_start..],
-                0,
-                is_last,
-                output,
-                stop,
-                None,
-            );
-        }
+        debug_assert_ne!(self.level.strategy(), InternalStrategy::FullOptimal);
         self.deflate_compress_chunk_with_budget(
             &input[from..],
             data_start - from,
@@ -1520,16 +1511,7 @@ impl Compressor {
             &input[data_start..],
             is_last,
         );
-        if self.level.strategy() == InternalStrategy::FullOptimal {
-            return self.deflate_compress_chunk_with_budget(
-                &input[data_start..],
-                0,
-                is_last,
-                output,
-                stop,
-                Some(&mut session),
-            );
-        }
+        debug_assert_ne!(self.level.strategy(), InternalStrategy::FullOptimal);
         self.deflate_compress_chunk_with_budget(
             &input[from..],
             data_start - from,

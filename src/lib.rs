@@ -1,19 +1,20 @@
-//! zenflate: Pure Rust DEFLATE/zlib/gzip compression and decompression.
+//! Fast, 100% safe pure-Rust **gzip, zlib, and raw DEFLATE** compression and
+//! decompression — spanning sub-millisecond real-time compression through
+//! Zopfli-grade archival squeezing in one library, with zero C dependencies.
 //!
-//! Built on techniques from [libdeflate](https://github.com/ebiggers/libdeflate),
-//! [Zopfli](https://github.com/google/zopfli), and
-//! [Brotli](https://github.com/google/brotli).
-//!
-//! - **Compression** ([`Compressor` type][Compressor]) — buffer-to-buffer. Effort 0-200 with named
-//!   presets ([`CompressionLevel::balanced()`][CompressionLevel-balanced], etc.). Parallel gzip via
+//! - **Compression** ([`Compressor` type][Compressor]) — reusable
+//!   buffer-to-buffer compression across effort `0..=200` (named presets,
+//!   PNG-tuned modes, C `libdeflate` parity, and Zopfli-class full-optimal
+//!   parsing), cooperative time budgets, progressive best-result checkpoints,
+//!   and parallel gzip via
 //!   [`Compressor::gzip_compress_parallel()`][Compressor-gzip_compress_parallel].
-//! - **Decompression** ([`Decompressor`]) — buffer-to-buffer, fastest mode.
-//! - **Streaming decompression** ([`StreamDecompressor` type][StreamDecompressor]) — pull-based, works
-//!   with any [`InputSource` trait][InputSource] including `&[u8]` (zero-cost) and
-//!   [`BufReadSource` adapter][BufReadSource] for `std::io::BufRead`.
-//!
-//! All three DEFLATE-based formats (raw DEFLATE, zlib, gzip) are supported for
-//! both compression and decompression.
+//! - **Whole-buffer decompression** ([`Decompressor`]) — fastest path, works in
+//!   `no_std` without `alloc`.
+//! - **Streaming decompression** ([`StreamDecompressor` type][StreamDecompressor]) —
+//!   bounded-memory pull-based decoding over `&[u8]` or any `std::io::BufRead`
+//!   via [`BufReadSource` adapter][BufReadSource].
+//! - **Checksums & PNG strips** — SIMD-accelerated Adler-32 / CRC-32 and
+//!   parallel strip compression/decompression in `zenflate::png`.
 //!
 //! # Quick start
 //!

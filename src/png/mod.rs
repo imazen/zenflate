@@ -426,7 +426,7 @@ impl<S: InputSource> StripDecoder<S> {
     /// Uses [`DEFAULT_CAPACITY`] for the output buffer; call
     /// [`with_capacity`](Self::with_capacity) to override, or
     /// [`with_history`](Self::with_history) if the strip was encoded with
-    /// [`StripCompressor::compress_with_history`].
+    /// `StripCompressor::compress_with_history`.
     pub fn continuation_strip(source: S) -> Self {
         let inner =
             StreamDecompressor::zlib_continuation(source, DEFAULT_CAPACITY).with_segment_end(true);

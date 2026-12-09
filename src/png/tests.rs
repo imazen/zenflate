@@ -703,6 +703,11 @@ fn strip_decoder_with_history_decodes_primed_strip_independently() {
     full.extend_from_slice(&s0);
     full.extend_from_slice(&s1);
 
+    let hist_s0 = StripHistory::new(&s0);
+    assert_eq!(hist_s0.as_bytes(), &s0[..]);
+    assert!(!StripKind::NonFinal.is_final());
+    assert!(StripKind::Final.is_final());
+
     for level in [
         CompressionLevel::png(4),
         CompressionLevel::png(12),
@@ -718,13 +723,7 @@ fn strip_decoder_with_history_decodes_primed_strip_independently() {
 
         let mut z1 = vec![0u8; StripCompressor::bound(s1.len())];
         let n1 = comp
-            .compress_with_history(
-                StripHistory(&s0),
-                &s1,
-                &mut z1,
-                StripKind::Final,
-                Unstoppable,
-            )
+            .compress_with_history(hist_s0, &s1, &mut z1, StripKind::Final, Unstoppable)
             .unwrap();
         z1.truncate(n1);
 
@@ -732,11 +731,12 @@ fn strip_decoder_with_history_decodes_primed_strip_independently() {
         let mut z1_with_trailer = z1.clone();
         z1_with_trailer.extend_from_slice(&full_adler.to_be_bytes());
 
-        // Decoding primed z1 without history must fail for efforts <= 30
-        // because z1 actively references s0 (FullOptimal efforts > 30 ignore
-        // history and emit an independent strip).
+        // Decoding primed z1 without history (including explicit empty history)
+        // must fail for efforts <= 30 because z1 actively references s0
+        // (FullOptimal efforts > 30 ignore history and emit an independent strip).
         if level.effort() <= 30 {
-            let mut no_hist = StripDecoder::continuation_strip(&z1_with_trailer[..]);
+            let mut no_hist = StripDecoder::continuation_strip(&z1_with_trailer[..])
+                .with_history(StripHistory::new(&[]));
             let mut failed = false;
             while !no_hist.is_done() {
                 match no_hist.fill() {
@@ -756,16 +756,17 @@ fn strip_decoder_with_history_decodes_primed_strip_independently() {
             );
         }
 
-        // Decoding with StripHistory(&s0) (test both builder orders: with_history then
-        // with_capacity, and with_capacity then with_history) must succeed bit-for-bit.
+        // Decoding with StripHistory::new(&s0) (test both builder orders and
+        // re-seeding an already-allocated buffer) must succeed bit-for-bit.
         for reverse_order in [false, true] {
             let mut dec = if reverse_order {
                 StripDecoder::continuation_strip(&z1_with_trailer[..])
                     .with_capacity(8 * 1024)
-                    .with_history(StripHistory(&s0))
+                    .with_history(hist_s0)
+                    .with_history(hist_s0)
             } else {
                 StripDecoder::continuation_strip(&z1_with_trailer[..])
-                    .with_history(StripHistory(&s0))
+                    .with_history(hist_s0)
                     .with_capacity(8 * 1024)
             };
             let mut decoded = Vec::new();

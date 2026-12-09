@@ -61,7 +61,7 @@ enum ClockInstant {
 ///
 /// # Clock selection
 ///
-/// - On native `std` targets (and WASI), [`TimeBudget::new`] reads the standard
+/// - On native `std` targets (and WASI), `TimeBudget::new` reads the standard
 ///   monotonic clock (`std::time::Instant`).
 /// - On browser WebAssembly (`wasm32-unknown-unknown`, where `Instant::now()`
 ///   panics) and `no_std` targets, use [`TimeBudget::with_clock`] with a

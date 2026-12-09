@@ -22,6 +22,8 @@ exclude = [
     ".zenbench/",
     "copter-report/",
     "Cross.toml",
+    "assets/",
+    "codecov.yml",
     "Cargo.toml.original.txt",
     "Dockerfile",
     "justfile",

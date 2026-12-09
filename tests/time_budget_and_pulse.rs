@@ -1100,9 +1100,73 @@ fn stream_decompressor_accounting_concatenated_streams_and_060_api_symmetry() {
     ch.update(&raw0);
     let mut ch2 = zenflate::Crc32Hasher::new_with_initial(ch.finalize());
     ch2.update(&raw1);
+    assert_eq!(
+        DecompressionError::Stopped(StopReason::Cancelled).as_stop_reason(),
+        Some(StopReason::Cancelled)
+    );
+    assert_eq!(DecompressionError::BadData.as_stop_reason(), None);
+
+    // 0-byte input progress reporting edge case (ByteProgress::advance(0)).
+    let empty_pulse = TestPulse::new(None);
+    let mut empty_out = vec![0u8; Compressor::zlib_compress_bound(0)];
+    let empty_n = Compressor::new(CompressionLevel::fastest())
+        .zlib_compress_with_pulse(&[], &mut empty_out, &empty_pulse)
+        .unwrap();
+    verify_three_decoders_zlib(&empty_out[..empty_n], &[], "empty_pulse");
+    assert_eq!(empty_pulse.total(), Some(Total::Exact(0)));
+
     assert_eq!(ch2.finalize(), zenflate::Crc32Hasher::hash(&combined_raw));
     assert_eq!(
         zenflate::Crc32Hasher::hash(&combined_raw),
         zenflate::crc32(zenflate::Crc32Hasher::INITIAL, &combined_raw)
     );
+}
+
+/// Exercises the >= 24 MiB / >= 30 MiB compressed-input `COPY_16` large-buffer
+/// whole-buffer inflate path (`slice_cursor`, `packed_offsets`, `fastloop_match_copy_16`,
+/// and `core_v4_copy_16` on AVX-512) end-to-end.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn oneshot_large_copy_16_inflate_roundtrip() {
+    // Build a deterministic 36 MiB 7-bit input (~7 bits/byte, ~30.5 MiB
+    // compressed) punctuated with short matches and 258-byte runs so `Turbo`
+    // emits dynamic Huffman blocks (not stored blocks) totaling > 30 MiB
+    // (crossing both x86_64 24 MiB and aarch64 30 MiB thresholds).
+    const TOTAL: usize = 36 * 1024 * 1024;
+    let mut input = vec![0u8; TOTAL];
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut pos = 0usize;
+    while pos + 8 <= TOTAL {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let bytes = x.to_le_bytes().map(|b| b & 0x7F);
+        input[pos..pos + 8].copy_from_slice(&bytes);
+        pos += 8;
+    }
+    // Sprinkle short/long repeats every 8 KiB so the dynamic Huffman fastloop
+    // exercises literal+length pairs, short matches, and run copies in COPY_16.
+    let mut blk = 8 * 1024;
+    while blk + 320 < TOTAL {
+        input.copy_within(blk - 200..blk - 180, blk); // 20B match, dist 200
+        input[blk + 32..blk + 290].fill(0x5A); // 258B run
+        blk += 8 * 1024;
+    }
+
+    let mut compressed = vec![0u8; Compressor::deflate_compress_bound(TOTAL)];
+    let n = Compressor::new(CompressionLevel::fastest())
+        .deflate_compress(&input, &mut compressed, Unstoppable)
+        .unwrap();
+    assert!(
+        (30 * 1024 * 1024..TOTAL).contains(&n),
+        "expected >= 30 MiB dynamic-Huffman compressed stream (< {TOTAL}), got {n}"
+    );
+
+    let mut decoded = vec![0u8; TOTAL];
+    let r = Decompressor::new()
+        .deflate_decompress(&compressed[..n], &mut decoded, Unstoppable)
+        .unwrap();
+    assert_eq!(r.input_consumed, n);
+    assert_eq!(r.output_written, TOTAL);
+    assert_eq!(decoded, input);
 }

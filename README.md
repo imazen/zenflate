@@ -1,6 +1,29 @@
-# zenflate [![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenflate/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/imazen/zenflate/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/zenflate?style=flat-square)](https://crates.io/crates/zenflate) [![lib.rs](https://img.shields.io/crates/v/zenflate?style=flat-square&label=lib.rs&color=blue)](https://lib.rs/crates/zenflate) [![docs.rs](https://img.shields.io/docsrs/zenflate?style=flat-square)](https://docs.rs/zenflate) [![Fuzz](https://img.shields.io/github/actions/workflow/status/imazen/zenflate/fuzz.yml?branch=main&style=flat-square&label=fuzz)](https://github.com/imazen/zenflate/actions/workflows/fuzz.yml) [![Downloads](https://img.shields.io/crates/d/zenflate?style=flat-square)](https://crates.io/crates/zenflate) [![Coverage](https://codecov.io/gh/imazen/zenflate/branch/main/graph/badge.svg)](https://codecov.io/gh/imazen/zenflate) [![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square)](#license) [![MSRV](https://img.shields.io/badge/MSRV-1.89-blue?style=flat-square)](https://doc.rust-lang.org/cargo/reference/manifest.html#the-rust-version-field)
+# <img src="https://raw.githubusercontent.com/imazen/zenflate/main/assets/icon.svg" width="32" height="32" align="absmiddle" alt=""> zenflate
 
-Pure Rust DEFLATE / zlib / gzip. Compression spans effort levels 0–200 (with a separate C libdeflate compatibility mode), with whole-buffer and streaming decompression plus SIMD Adler-32 / CRC-32. The crate supports `no_std` and forbids unsafe code in every build. Compression and streaming decompression require `alloc`, and whole-buffer decompression works without it. With `std`, the fixed-Huffman table cache allocates once per process.
+<!-- crates.io:skip-start -->
+[![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenflate/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/imazen/zenflate/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/zenflate?style=flat-square)](https://crates.io/crates/zenflate)
+[![docs.rs](https://img.shields.io/docsrs/zenflate/latest?style=flat-square)](https://docs.rs/zenflate/latest/zenflate/)
+[![deps.rs](https://deps.rs/crate/zenflate/latest/status.svg?style=flat-square)](https://deps.rs/repo/github/imazen/zenflate)
+[![MSRV](https://img.shields.io/badge/MSRV-1.89-52525b?style=flat-square)](https://github.com/imazen/zenflate/blob/main/Cargo.toml)
+[![fuzzing](https://img.shields.io/badge/fuzzing-continuous-0f766e?style=flat-square)](#license--support)
+[![codecov](https://img.shields.io/codecov/c/github/imazen/zenflate/main?style=flat-square)](https://codecov.io/gh/imazen/zenflate)
+[![crates.io downloads](https://img.shields.io/crates/d/zenflate?style=flat-square)](https://crates.io/crates/zenflate)
+<!-- crates.io:skip-end -->
+
+<a href="#license--support">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://www.imazen.io/badges/zenflate-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://www.imazen.io/badges/zenflate-light.svg">
+    <img alt="Imazen-Supported zenflate spec plate" src="https://www.imazen.io/badges/zenflate.svg">
+  </picture>
+</a>
+
+Fast, 100% safe pure-Rust **gzip, zlib, and raw DEFLATE** compression and decompression — covering everything from sub-millisecond real-time compression to Zopfli-grade archival squeezing in one library, with zero C dependencies.
+
+Most Rust codebases end up stitching together separate crates for fast online compression, PNG-filtered scanlines, and slow offline Zopfli optimization. `zenflate` puts the entire speed-to-size spectrum behind one reusable buffer-to-buffer `Compressor`, paired with fast whole-buffer and bounded streaming decompression, cooperative deadlines, and SIMD-accelerated Adler-32 / CRC-32 checksums.
+
+`#![forbid(unsafe_code)]` · `no_std` (decode without `alloc`; encode & stream decode with `alloc`) · MSRV 1.89 · x86-64 / ARM64 / WASM SIMD · MIT OR Apache-2.0
 
 ## Quick start
 
@@ -9,300 +32,186 @@ Pure Rust DEFLATE / zlib / gzip. Compression spans effort levels 0–200 (with a
 zenflate = "0.6.0"
 ```
 
+Compress and decompress an in-memory buffer in two lines (`zlib_compress` / `zlib_decompress` have the exact same signature):
+
 ```rust
 use zenflate::{CompressionLevel, gzip_compress, gzip_decompress};
 
 let data = b"the quick brown fox jumps over the lazy dog, again and again";
 
-let packed = gzip_compress(data, CompressionLevel::balanced()).unwrap();
-let restored = gzip_decompress(&packed, 1024 * 1024).unwrap();
+let packed = gzip_compress(data, CompressionLevel::balanced())?;
+// Second argument caps decoded length in bytes to protect against decompression bombs.
+let restored = gzip_decompress(&packed, 16 * 1024 * 1024)?;
 assert_eq!(restored, data);
 ```
 
-The second argument to `gzip_decompress` caps the decoded length in bytes.
-`zlib_compress` and `zlib_decompress` have the same shape. The gzip helper
-decodes one member. For concatenated gzip members, use
-`Decompressor::gzip_decompress` and advance the input by `input_consumed`
-after each member. The APIs below cover caller-owned buffers, raw DEFLATE,
-streaming, and cancellation.
-
-## Usage
-
-### Compress
+For hot loops, servers, codecs, or raw DEFLATE, reuse a [`Compressor`](https://docs.rs/zenflate/latest/zenflate/struct.Compressor.html) and [`Decompressor`](https://docs.rs/zenflate/latest/zenflate/struct.Decompressor.html) across buffers with zero steady-state allocations:
 
 ```rust
-use zenflate::{Compressor, CompressionLevel, Unstoppable};
+use zenflate::{CompressionLevel, Compressor, Decompressor, Unstoppable};
 
 let data = b"Hello, World! Hello, World! Hello, World!";
+
+// Compress into a caller-owned buffer (raw DEFLATE; zlib_* and gzip_* match this shape).
 let mut compressor = Compressor::new(CompressionLevel::balanced());
+let mut packed = vec![0u8; Compressor::deflate_compress_bound(data.len())];
+let packed_len = compressor.deflate_compress(data, &mut packed, Unstoppable)?;
 
-let bound = Compressor::deflate_compress_bound(data.len());
-let mut compressed = vec![0u8; bound];
-let compressed_len = compressor
-    .deflate_compress(data, &mut compressed, Unstoppable)
-    .unwrap();
-let compressed = &compressed[..compressed_len];
+// Decompress into a caller-sized buffer — its length is your hard output ceiling.
+let mut out = vec![0u8; 1024 * 1024];
+let res = Decompressor::new()
+    .deflate_decompress(&packed[..packed_len], &mut out, Unstoppable)?;
+assert_eq!(&out[..res.output_written], data);
 ```
 
-### Decompress
+*Note:* one-shot `Decompressor` methods may use up to ~32 bytes past `res.output_written` inside `out` as fast-loop scratch space, so treat `out[res.output_written..]` as unspecified.
+
+## Status
+
+- **Preview (`0.x`, Imazen Tier 1 — Core Production):** Powers [`zenpng`](https://github.com/imazen/zenpng) in production. Breaking API changes happen only in `0.N` minor bumps (see [`CHANGELOG.md`](https://github.com/imazen/zenflate/blob/main/CHANGELOG.md)). Verified across x86-64, ARM64, i686, and WebAssembly against C `libdeflate` and `miniz_oxide`, backed by continuous `cargo-fuzz`.
+- **When to reach for something else (Not supported):**
+  - **Unbounded `std::io::Write` streaming compression:** Compression operates on in-memory buffers (plus [`CompressorSnapshot`](https://docs.rs/zenflate/latest/zenflate/struct.CompressorSnapshot.html) branching, parallel gzip chunking, and parallel PNG strips). If you need to compress a multi-gigabyte stream through a `Write` pipe in constant memory without buffering chunks, [`flate2`](https://crates.io/crates/flate2) (`zlib-rs` or `miniz_oxide` backend) is a great fit. *(Streaming **decompression** in bounded memory is built in via `StreamDecompressor`.)*
+  - **Multi-member one-shot `gzip_decompress`:** `zenflate::gzip_decompress` decodes a single gzip member. For concatenated multi-member `.gz` files, use `StreamDecompressor::gzip` or loop `Decompressor::gzip_decompress` advancing by `res.input_consumed`.
+
+## Choosing a compression level
+
+Start with `CompressionLevel::balanced()` (the `Default`), or pick a preset / numeric effort from `0` to `200`:
+
+| Preset / Constructor | Effort | When to use it |
+|---|---|---|
+| `CompressionLevel::none()` | `0` | Stored blocks (no compression, framing + checksum only) |
+| `CompressionLevel::fastest()` | `1` | Real-time / transient payloads where latency dominates |
+| `CompressionLevel::fast()` | `10` | Fast greedy compression (`zlib` level 1–3 class) |
+| `CompressionLevel::balanced()` | `15` | Everyday general default (`Default`; `libdeflate` level 6 class) |
+| `CompressionLevel::high()` | `22` | Deeper double-lazy matching for smaller responses or caches |
+| `CompressionLevel::best()` | `30` | Multi-trajectory near-optimal parsing |
+| `CompressionLevel::from_effort(31..=200)` | `31–200` | Zopfli-class iterative full-optimal squeeze (offline assets, release bundles, archival PNGs) |
+| `CompressionLevel::png(1..=200)` | `1–200` | Tuned specifically for PNG-filtered image scanlines |
+| `CompressionLevel::libdeflate(0..=12)` | `0–12` | Byte-for-byte identical output with C `libdeflate` |
+
+## Streaming decompression
+
+For inputs that arrive from files, sockets, or don't fit in memory at once, [`StreamDecompressor`](https://docs.rs/zenflate/latest/zenflate/struct.StreamDecompressor.html) decompresses raw DEFLATE, zlib, or gzip in bounded memory. It works on `&[u8]` in `no_std + alloc`, or wraps any `std::io::BufRead` via [`BufReadSource`](https://docs.rs/zenflate/latest/zenflate/struct.BufReadSource.html) (and implements `Read + BufRead`).
 
 ```rust
-use zenflate::{Decompressor, Unstoppable};
+use zenflate::{DEFAULT_CAPACITY, StreamDecompressor};
 
-let mut decompressor = Decompressor::new();
-let mut output = vec![0u8; original_len];
-let result = decompressor
-    .deflate_decompress(compressed, &mut output, Unstoppable)
-    .unwrap();
-// result.input_consumed — bytes of compressed data consumed
-// result.output_written — bytes of decompressed data produced
-```
+let mut stream = StreamDecompressor::gzip(compressed_slice, DEFAULT_CAPACITY)
+    .with_max_output_size(Some(64 * 1024 * 1024)); // reject decompression bombs past 64 MiB
 
-For gzip and zlib, use `gzip_decompress` / `zlib_decompress` (identical shape).
-
-The one-shot decoders may overwrite up to about 32 bytes of `output` past
-`output_written` when the buffer is larger than the decoded data (the fast
-loop copies matches in fixed-size chunks). Bytes past `output_written` are not
-preserved, so don't decode into part of a buffer whose tail you need.
-
-**Server safety — bound the output.** The one-shot decompressors write into the
-`&mut [u8]` you pass, so **that buffer is the size cap**: for untrusted input you
-don't know the decompressed length up front (the gzip trailer is attacker-
-controlled), so size `output` to your maximum and decompression returns an error
-rather than over-allocating. If you instead use the streaming
-[`StreamDecompressor`](#streaming-decompression) (which manages its own buffer),
-limit total decoded output with `.with_max_output_size(Some(max_bytes))`.
-
-```rust
-// gzip into a hard-capped buffer (rejects anything larger):
-let mut out = vec![0u8; 100 * 1024 * 1024]; // 100 MiB ceiling
-match Decompressor::new().gzip_decompress(gzip_bytes, &mut out, Unstoppable) {
-    Ok(r) => { /* r.output_written bytes are valid */ }
-    Err(e) => { /* malformed input or output exceeds the 100 MiB ceiling */ }
-}
-```
-
-### Streaming decompression
-
-For inputs that don't fit in memory or arrive incrementally. Works with
-`&[u8]` or any `std::io::BufRead` via `BufReadSource`.
-
-Construct with `deflate`/`zlib`/`gzip` (each takes the source plus an output
-buffer capacity — `DEFAULT_CAPACITY` is 64 KiB), then drive the
-`fill` → `peek` → `advance` loop until `is_done()`:
-
-```rust
-use zenflate::{StreamDecompressor, DEFAULT_CAPACITY};
-
-// From a slice (`&[u8]` is an input source):
-let mut stream = StreamDecompressor::deflate(compressed_data, DEFAULT_CAPACITY);
 while !stream.is_done() {
-    stream.fill()?;             // pull from source, decompress into the buffer
-    let chunk = stream.peek();  // borrow the available decompressed output
+    let chunk = stream.fill()?;
     // process chunk...
     let n = chunk.len();
-    stream.advance(n);          // mark consumed, freeing buffer space
+    stream.advance(n);
 }
-
-// From a BufRead (std only):
-use zenflate::BufReadSource;
-let file = std::io::BufReader::new(std::fs::File::open("data.gz").unwrap());
-let mut stream = StreamDecompressor::gzip(BufReadSource::new(file), DEFAULT_CAPACITY);
-// stream also implements Read + BufRead
+// Exact byte accounting (safe for concatenated streams):
+let (_in_bytes, _out_bytes) = (stream.input_consumed(), stream.output_written());
 ```
 
-**Untrusted input / decompression bombs.** The whole-buffer `Decompressor`
-is naturally bounded by the output slice you pass it. The streaming API
-produces output incrementally, so for untrusted data cap the total with
-`with_max_output_size` (decoding errors when total output would exceed the
-cap); a stall guard also rejects streams that emit thousands of empty blocks
-without progress:
+A built-in stall guard also rejects malicious streams that emit thousands of empty blocks without making progress.
 
-```rust
-let mut stream = StreamDecompressor::gzip(compressed_data, DEFAULT_CAPACITY)
-    .with_max_output_size(Some(64 * 1024 * 1024)); // DecompressionError::OutputLimitExceeded past 64 MiB
-```
+## Deadlines, cancellation, progress & checkpoints
 
-### Checksum policy
+- **Hard cancellation (`enough::Stop`):** Every compression and whole-buffer decode call takes a `Stop` token (pass `Unstoppable` when unused) and aborts cooperatively with `Stopped(StopReason::Cancelled)` while leaving the compressor reusable.
+- **Soft time budgets (`TimeBudget`):** Attach a per-call budget via `Compressor::with_time_budget` (native `Instant`, or a custom monotonic clock for `no_std` and browser WASM). On expiry, compression finalizes the best complete stream built so far within the documented output bound instead of failing, and `time_budget_expired()` reports `true`.
+- **Bounded progress (`how_far::Pulse`):** Use `*_with_pulse` across compression, one-shot decode, streaming decode (`StreamDecompressor::fill_with_pulse`), PNG strip decode, and count-only stream scans.
+- **Progressive best-result callbacks (`Checkpoint`):** Iterative efforts expose `{deflate,zlib,gzip}_compress_with_checkpoint` and `StripCompressor::compress*_with_checkpoint` with zero overhead when unused — inspect exact sizes and stagnation in O(1), serialize intermediate snapshots on demand, or return `CheckpointAction::Finish` / `Cancel` to prune dominated candidates early.
 
-Zlib and gzip decoding verify checksums by default. Both decoder types accept
-`with_checksum(policy)`, with `ChecksumPolicy::Verify`, `Report` or `Ignore`.
-`Report` computes the
-checksum and exposes the comparison through `checksum_matched()` without
-rejecting a mismatch. `Ignore` avoids checksum computation and comparison;
-gzip's uncompressed-length check still applies. `with_skip_checksum(true)`
-retains its existing meaning: `Report`.
+See the [full usage guide](https://github.com/imazen/zenflate/blob/main/docs/usage.md) for code examples of every mode.
 
-### Formats
+## PNG strips, filter branching & parallel gzip
 
-All three DEFLATE-based formats are supported:
+- **Parallel PNG strips (`zenflate::png`):** [`StripCompressor`](https://docs.rs/zenflate/latest/zenflate/png/struct.StripCompressor.html) (`StripKind`, `StripHistory`) and [`StripDecoder`](https://docs.rs/zenflate/latest/zenflate/png/struct.StripDecoder.html) (`first_strip`, `continuation_strip`, `with_history`) compress and decode independent or history-primed strips that concatenate into one standard zlib stream (PNG `iDOT` layout).
+- **Filter branching (`CompressorSnapshot`):** Snapshot and restore incremental compressor state to evaluate competing PNG row filters from the same history point.
+- **Parallel gzip (`threads` feature):** `Compressor::gzip_compress_parallel` splits large buffers across threads with 32 KiB dictionary overlap and combines CRC-32 checksums into one valid gzip stream.
 
-```rust
-// Raw DEFLATE
-compressor.deflate_compress(data, &mut out, Unstoppable)?;
-decompressor.deflate_decompress(compressed, &mut out, Unstoppable)?;
+## Checksums
 
-// zlib (2-byte header + DEFLATE + Adler-32)
-compressor.zlib_compress(data, &mut out, Unstoppable)?;
-decompressor.zlib_decompress(compressed, &mut out, Unstoppable)?;
+Adler-32 and CRC-32 are available standalone with runtime-dispatched SIMD (AVX2 / AVX-512 / PCLMULQDQ on x86-64, NEON / PMULL on ARM64, `simd128` on WASM):
 
-// gzip (10-byte header + DEFLATE + CRC-32)
-compressor.gzip_compress(data, &mut out, Unstoppable)?;
-decompressor.gzip_decompress(compressed, &mut out, Unstoppable)?;
-```
+- One-shot and streaming: `adler32`, `crc32`, [`Adler32Hasher`](https://docs.rs/zenflate/latest/zenflate/struct.Adler32Hasher.html), [`Crc32Hasher`](https://docs.rs/zenflate/latest/zenflate/struct.Crc32Hasher.html), plus `adler32_combine` / `crc32_combine` for parallel chunking.
+- Decoder checksum control: `with_checksum(ChecksumPolicy::Verify | Report | Ignore)` on both `Decompressor` and `StreamDecompressor` (`Verify` is the default).
 
-### Advanced usage
-
-- [Compression levels](https://github.com/imazen/zenflate/blob/main/docs/usage.md#compression-levels) covers presets, effort 0–200 and libdeflate compatibility.
-- [PNG image data](https://github.com/imazen/zenflate/blob/main/docs/usage.md#png-image-data) and [PNG strips](https://github.com/imazen/zenflate/blob/main/docs/usage.md#png-strips-for-parallel-encode-and-decode) cover filtered rows, parallel strips and history.
-- [Parallel gzip](https://github.com/imazen/zenflate/blob/main/docs/usage.md#parallel-gzip-compression) and [cancellation, time budgets, checkpoints, and `how-far` progress](https://github.com/imazen/zenflate/blob/main/docs/usage.md#cancellation-time-budgets-and-how-far-progress) cover cooperative `TimeBudget` (`with_time_budget`), lazy progressive best-checkpoint callbacks (`*_compress_with_checkpoint`, `Checkpoint`, `CheckpointAction`), `enough::Stop`, and `how_far::Pulse` (`*_with_pulse`) for long-running operations.
-
-## Features
+## Cargo features
 
 | Feature | Default | Effect |
-|---------|---------|--------|
-| `std` | yes | `std::io::{Read, BufRead}` integration (`BufReadSource`) |
-| `alloc` | yes (via `std`) | Streaming decompression |
-| `compress` | yes | `Compressor` / `CompressionLevel` (implies `alloc`) |
-| `simd` | yes | Runtime-dispatched SIMD for checksums, matchfinders, and near-optimal parsing |
+|---|:---:|---|
+| `std` | yes | `std::io::{Read, BufRead}` (`BufReadSource`), native `TimeBudget::new` |
+| `alloc` | yes | Streaming decompression (`StreamDecompressor`, `png::StripDecoder`), `how-far` progress |
+| `compress` | yes | `Compressor`, `CompressionLevel`, `TimeBudget`, `Checkpoint`, `png::StripCompressor` |
+| `simd` | yes | Runtime-dispatched SIMD checksums, matchfinders, and near-optimal parsing |
 | `avx512` | yes | AVX-512 SIMD tiers (implies `simd`) |
-| `threads` | yes | Parallel gzip (`gzip_compress_parallel`, implies `compress`); disable for thread-less `wasm32` |
-| `scan` | no | Count-only DEFLATE and zlib stream inspection without materializing decoded bytes |
-| `unchecked` | no | Deprecated compatibility feature. All builds use the safe implementation. |
+| `threads` | yes | `gzip_compress_parallel` (disable for single-threaded `wasm32`) |
+| `scan` | no | Count-only DEFLATE/zlib stream inspection without materializing decoded bytes |
+| `unchecked` | no | Deprecated no-op compatibility flag; every build uses safe Rust |
 
-Decompression works in `no_std` without `alloc`; all state is stack-allocated.
-
-For a minimal, fast-to-compile decoder, disable default features:
+For a minimal, fast-to-compile decode-only build (two tiny pure-Rust dependencies: `enough` and `how-far`; no proc macros, no SIMD):
 
 ```toml
+[dependencies]
 zenflate = { version = "0.6.0", default-features = false, features = ["std"] }
 ```
 
-That decode-only configuration has two minimal pure-Rust direct dependencies
-(`enough` and `how-far`) — no proc macros, no SIMD — and still decodes all
-three formats with checksum verification (scalar Adler-32/CRC-32) and
-streaming/progress support. Pure `no_std` builds without `alloc`
-(`default-features = false`) depend solely on `enough`.
+Pure `no_std` without `alloc` (`default-features = false`) supports stack-allocated whole-buffer decompression and scalar checksums with a single dependency (`enough`).
 
-**Migrating from 0.3:** with `default-features = false`, add `compress` if you
-compress and `simd` if you want SIMD checksums; both were previously implied
-by `alloc` / always-on.
+<!-- crates.io:skip-start -->
+## Benchmarks
 
-## Performance
+Performance depends on input, effort, CPU, and enabled features. Reproducible harnesses, pinned peer crate versions, and measured results across x86-64, Apple Silicon, and WASM live in **[benchmarks/README.md](https://github.com/imazen/zenflate/blob/main/benchmarks/README.md)**.
 
-Performance depends on input, effort, CPU and enabled features. The measured
-workloads, build settings and commands are in the
-[benchmark records](https://github.com/imazen/zenflate/tree/main/benchmarks).
+```sh
+cargo bench --bench throughput
+cargo bench --bench checksum_tiers
+```
+<!-- crates.io:skip-end -->
 
-## How it works
+## Acknowledgments
 
-zenflate started as a port of Eric Biggers'
-[libdeflate](https://github.com/ebiggers/libdeflate) and has grown into its
-own implementation. The core decompressor, matchfinders, Huffman construction,
-and block splitting trace back to libdeflate. On top of that foundation,
-zenflate pulls in techniques from several other projects and adds original work:
+`zenflate` started as a port of Eric Biggers' [`libdeflate`](https://github.com/ebiggers/libdeflate) and has grown into an independent pure-Rust implementation drawing on ideas from several projects:
 
-- **Effort-based compression (0–200)** with named presets, replacing
-  libdeflate's fixed 0–12 levels while retaining dedicated byte-identical C
-  parity via `CompressionLevel::libdeflate(0..=12)`. Includes progressive
-  `Turbo` (`1..=4`) and `FastHt` (`5..=9`) matchfinders, `Greedy`/`Lazy`/`Lazy2`
-  hash chains (`10..=22`), and multi-trajectory exact-scored near-optimal
-  parsing (`23..=30` and `png(19..=30)`).
-- **Full-optimal compression (`31..=200`)** (Zopfli-style iterative forward-DP
-  squeeze), ported from [zenzop](https://github.com/imazen/zenzop) with
-  Katajainen bounded package-merge for optimal length-limited Huffman codes.
-  Ramps smoothly from 3 iterations (`e31`) to 184 iterations (`e200`), using a
-  dual-scored standard Zopfli trajectory paired with expanded 32-combo precode
-  search, 8-combo auto-type block splitting, small-block fixed-Huffman DP
-  re-optimization, and a runs-only guard on flat or filtered blocks.
-- **Multi-strategy Huffman optimization** combining raw counts, Brotli-inspired
-  frequency smoothing, upstream Zopfli RLE smoothing (`OptimizeHuffmanForRle`),
-  and max-bits sweeps (`14..=9`) scored with exact dynamic tree header bit
-  counts to pick the smallest encoding per block.
-- **Parallel gzip compression** using pigz-style chunking with 32KB dictionary
-  overlap and combined CRC-32 via GF(2) matrix.
-- **Streaming decompression** via a pull-based API that works in `no_std + alloc`.
-- **Snapshot/restore** (`CompressorSnapshot`) for branching compression state —
-  try different inputs from the same point and pick the best result (designed
-  for PNG filter selection).
-- **Cooperative time budgets, cancellation, and progress** via `TimeBudget`
-  (native `Instant` or custom `no_std`/WASM monotonic clock, finalizing valid
-  best-effort streams within documented bounds on expiry), `enough::Stop`, and
-  `how_far::Pulse` (`*_with_pulse`) across whole-buffer encode/decode, parallel
-  gzip, streaming decode, PNG strips, and count-only scan.
-
-SIMD acceleration for checksums (AVX2/AVX-512/PCLMULQDQ on x86, NEON/PMULL on
-aarch64, simd128 on WASM) uses [archmage](https://crates.io/crates/archmage).
-
-### Acknowledgments
-
-- [libdeflate](https://github.com/ebiggers/libdeflate) by Eric Biggers —
-  decompressor, matchfinders (hash table, hash chains, binary trees), Huffman
-  construction, block splitting, near-optimal parser, checksum implementations
-- [Zopfli](https://github.com/google/zopfli) by Lode Vandevenne and
-  Jyrki Alakuijala — full-optimal parsing concept, iterative cost
-  refinement, `optimize_huffman_for_rle` (Zopfli-style variant)
-- [zenzop](https://github.com/imazen/zenzop) — Rust Zopfli port used as the
-  source for katajainen, squeeze, and block splitter modules
-- [Brotli](https://github.com/google/brotli) by Jyrki Alakuijala and Zoltán Szabadka — frequency smoothing
-  algorithm for Huffman RLE encoding
-- [pigz](https://zlib.net/pigz/) by Mark Adler — parallel gzip chunking
-  strategy with dictionary overlap
-- [fdeflate](https://github.com/image-rs/fdeflate) (image-rs) — the PNG
-  ultra-fast, runs-only and greedy compressors that `png(1..=9)` adapt, and
-  the double-literal decode tables and chunked match copy in the inflate loop
-
-## MSRV
-
-The minimum supported Rust version is **1.89**.
+- **[libdeflate](https://github.com/ebiggers/libdeflate)** (Eric Biggers) — core decompressor, matchfinders, Huffman construction, block splitting, near-optimal parser, and checksum algorithms.
+- **[Zopfli](https://github.com/google/zopfli)** (Lode Vandevenne & Jyrki Alakuijala) and **[zenzop](https://github.com/imazen/zenzop)** — iterative full-optimal parsing, Katajainen bounded package-merge, and RLE histogram smoothing.
+- **[Brotli](https://github.com/google/brotli)** (Jyrki Alakuijala & Zoltán Szabadka) — frequency smoothing for Huffman RLE encoding.
+- **[pigz](https://zlib.net/pigz/)** (Mark Adler) — parallel gzip chunking with 32 KiB dictionary overlap.
+- **[fdeflate](https://github.com/image-rs/fdeflate)** (`image-rs`) — PNG ultra-fast, runs-only, and greedy strategies, double-literal decode tables, and chunked match copies.
 
 ## AI-Generated Code Notice
 
-Developed with assistance from Claude (Anthropic) and Codex (OpenAI). Not all code manually reviewed. Review critical paths before production use.
+Developed with AI coding assistance. Not all code has been manually line-reviewed; review critical paths before production use.
 
-## License
+## License & Support
 
-Zenflate is available under either the [MIT license](https://github.com/imazen/zenflate/blob/main/LICENSE-MIT) or the
-[Apache License, Version 2.0](https://github.com/imazen/zenflate/blob/main/LICENSE-APACHE), at your option.
+Licensed under **MIT OR Apache-2.0**, at your option ([LICENSE-MIT](https://github.com/imazen/zenflate/blob/main/LICENSE-MIT) / [LICENSE-APACHE](https://github.com/imazen/zenflate/blob/main/LICENSE-APACHE)). Upstream code derived from `libdeflate` is MIT-licensed; see [LICENSE-LIBDEFLATE](https://github.com/imazen/zenflate/blob/main/LICENSE-LIBDEFLATE).
 
-Upstream code from [ebiggers/libdeflate](https://github.com/ebiggers/libdeflate) is licensed under MIT.
-The upstream copyright and permission notice is included in [LICENSE-LIBDEFLATE](https://github.com/imazen/zenflate/blob/main/LICENSE-LIBDEFLATE).
+**Imazen-Supported:** Tier 1 — Core Production · **API (Semver):** Evolving
+
+**Engineering & QA:** `#![forbid(unsafe_code)]`, `no_std`, continuous `cargo-fuzz`, x86-64 / ARM64 / i686 / WASM CI, `cargo semver-checks`.
+
+Sustainably maintained by [Imazen](https://www.imazen.io). Our business, for the last 15 years, has been entirely focused on providing reliable OSS libraries, tools, and imaging servers to developers. Need our dual-licensed codecs or imaging servers in closed-source or SaaS projects? One [All Products Pack](https://www.imazen.io/pricing) commercial-permissive license covers all of them (starting at $1 for qualifying startups/OSS).
 
 ### Production Supply Chain
 
-- [enough] provides cooperative cancellation and is the sole dependency in pure
-  `no_std` builds without `alloc`.
-- [how-far](https://crates.io/crates/how-far) provides bounded progress and
-  cancellation pulses when `alloc` is enabled (including default and `std`
-  decode-only builds).
-- [archmage] handles runtime SIMD dispatch behind the `simd` feature. Its
-  dependency tree includes Rust procedural-macro tooling at build time and
-  `safe_unaligned_simd` wrappers around unaligned SIMD intrinsics.
-- [magetypes](https://crates.io/crates/magetypes) provides the SIMD vectors used
-  in near-optimal parsing when `simd` is enabled.
+Non-dev (`[dependencies]`) graph: **12 crates** (4 direct, 8 transitive) — dev/test/bench dependencies excluded.
 
-## Image tech I maintain
+- **Imazen-maintained (6):** [`enough`](https://crates.io/crates/enough) (sole dependency in pure `no_std`), [`how-far`](https://crates.io/crates/how-far) (`alloc`), [`archmage`](https://crates.io/crates/archmage) and [`magetypes`](https://crates.io/crates/magetypes) (`simd`, never exposed in `zenflate`'s public API); transitive: `archmage-macros`, `winarm-cpufeatures`.
+- **Audited external (6, `simd` feature only):** `safe_unaligned_simd` (`no_std` safe unaligned SIMD load/store wrapper) and dtolnay compile-time proc-macro crates (`proc-macro2`, `quote`, `rustversion`, `syn`, `unicode-ident`).
+- Zero C dependencies, zero build scripts in `zenflate`, zero third-party codecs in `[dependencies]`.
+
+## Part of the Imazen Ecosystem
 
 | | |
 |:--|:--|
-| **Codecs** ¹ | [zenjpeg] · [zenpng] · [zenwebp] · [zengif] · [zenavif] · [zenjxl] · [zenjxl-decoder] · [jxl-encoder] · [zenbitmaps] · [heic] · [zentiff] · [zenpdf] · [zensvg] · [zenjp2] · [zenraw] · [ultrahdr] |
-| Codec internals | [zenrav1e] · [rav1d-safe] · [zenravif] · [zenavif-parse] · [zenavif-serialize] |
-| Compression | **zenflate** · [zenzop] · [zenzstd] |
-| Processing | [zenresize] · [zenquant] · [zenblend] · [zenfilters] · [zensally] · [zentone] |
-| Pixels & color | [zenpixels] · [zenpixels-convert] · [linear-srgb] · [garb] · [zenyuv] |
-| Pipeline & framework | [zenpipe] · [zencodec] · [zencodecs] · [zenlayout] · [zennode] · [zenwasm] · [zentract] |
-| Metrics | [zensim] · [fast-ssim2] · [butteraugli] · [zenmetrics] · [resamplescope-rs] |
-| Pickers & ML | [zenanalyze] · [zenpredict] · [zenpicker] · [zenanalyze-api] |
-| Test corpora | [codec-corpus] · [imazen-26] |
-| Products | [Imageflow] image engine ([.NET][imageflow-dotnet] · [Node][imageflow-node] · [Go][imageflow-go]) · [Imageflow Server] · [ImageResizer] (C#) |
+| **Codecs** ¹ | [zenjpeg] · [zenpng] · [zenwebp] · [zengif] · [zenavif] · [zenjxl] · [zenjxl-decoder] · [jxl-encoder] · [zenbitmaps] · [zentiff] |
+| Internals & compression | [rav1d-safe] · [zenavif-parse] · [zenavif-serialize] · [zenav1-svt] · **zenflate** · [zenzstd] · [zenhash] |
+| Processing & color | [zenresize] · [zenquant] · [zenblend] · [zenfilters] · [zensally] · [zentone] · [zenpixels] · [zenpixels-convert] · [linear-srgb] · [garb] · [zenyuv] · [lcms] |
+| Pipeline, metrics & ML | [zenpipe] · [zencodec] · [zencodecs] · [zenlayout] · [zennode] · [zenwasm] · [zensim] · [zensim-regress] · [fast-ssim2] · [butteraugli] · [zenanalyze] · [zenpredict] · [zenpicker] · [zenanalyze-api] · [imazen-26] |
+| Rust foundations | [archmage] · [magetypes] · [magemath] · [enough] · [how-far] · [how-far-really] · [whereat] · [zenbench] · [winarm-cpufeatures] · [cargo-copter] · [cargo-read] |
+| Products & catalog | [Imageflow] ([.NET][imageflow-dotnet] · [Node][imageflow-node] · [Go][imageflow-go]) · [Imageflow Server] · [ImageResizer] (C#) · [All 80+ crates & support tiers](https://www.imazen.io/open-source) · [All Products Pack](https://www.imazen.io/pricing) |
 
-<sub>¹ pure-Rust, `#![forbid(unsafe_code)]` codecs, as of 2026</sub>
+<sub>¹ 100% safe, pure-Rust codecs</sub>
 
-### General Rust awesomeness
-
-[zenbench] · [archmage] · [magetypes] · [enough] · [whereat] · [cargo-copter] · [zenutils]
-
-[Open source](https://www.imazen.io/open-source) · [@imazen](https://github.com/imazen) · [@lilith](https://github.com/lilith) · [lib.rs/~lilith](https://lib.rs/~lilith)
+[Imazen Open Source](https://www.imazen.io/open-source) · [All Products Pack ($1+)](https://www.imazen.io/pricing) · [@imazen](https://github.com/imazen) · [@lilith](https://github.com/lilith) · [lib.rs/~lilith](https://lib.rs/~lilith)
 
 [zenjpeg]: https://github.com/imazen/zenjpeg
 [zenpng]: https://github.com/imazen/zenpng
@@ -313,20 +222,13 @@ The upstream copyright and permission notice is included in [LICENSE-LIBDEFLATE]
 [zenjxl-decoder]: https://github.com/imazen/zenjxl-decoder
 [jxl-encoder]: https://github.com/imazen/jxl-encoder
 [zenbitmaps]: https://github.com/imazen/zenbitmaps
-[heic]: https://github.com/imazen/heic
 [zentiff]: https://github.com/imazen/zenextras
-[zenpdf]: https://github.com/imazen/zenextras
-[zensvg]: https://github.com/imazen/zenextras
-[zenjp2]: https://github.com/imazen/zenextras
-[zenraw]: https://github.com/imazen/zenraw
-[ultrahdr]: https://github.com/imazen/ultrahdr
-[zenrav1e]: https://github.com/imazen/zenrav1e
 [rav1d-safe]: https://github.com/imazen/rav1d-safe
-[zenravif]: https://github.com/imazen/cavif-rs
 [zenavif-parse]: https://github.com/imazen/zenavif
 [zenavif-serialize]: https://github.com/imazen/zenavif
-[zenzop]: https://github.com/imazen/zenzop
+[zenav1-svt]: https://github.com/imazen/zenav1-svt
 [zenzstd]: https://github.com/imazen/zenzstd
+[zenhash]: https://github.com/imazen/zenhash
 [zenresize]: https://github.com/imazen/zenresize
 [zenquant]: https://github.com/imazen/zenquant
 [zenblend]: https://github.com/imazen/zenblend
@@ -338,31 +240,33 @@ The upstream copyright and permission notice is included in [LICENSE-LIBDEFLATE]
 [linear-srgb]: https://github.com/imazen/linear-srgb
 [garb]: https://github.com/imazen/garb
 [zenyuv]: https://github.com/imazen/zenjpeg
+[lcms]: https://github.com/imazen/lcms
 [zenpipe]: https://github.com/imazen/zenpipe
 [zencodec]: https://github.com/imazen/zencodec
 [zencodecs]: https://github.com/imazen/zenpipe
 [zenlayout]: https://github.com/imazen/zenpipe
 [zennode]: https://github.com/imazen/zennode
 [zenwasm]: https://github.com/imazen/zenwasm
-[zentract]: https://github.com/imazen/zentract
 [zensim]: https://github.com/imazen/zensim
+[zensim-regress]: https://github.com/imazen/zensim
 [fast-ssim2]: https://github.com/imazen/fast-ssim2
 [butteraugli]: https://github.com/imazen/butteraugli
-[zenmetrics]: https://github.com/imazen/zenmetrics
-[resamplescope-rs]: https://github.com/imazen/resamplescope-rs
 [zenanalyze]: https://github.com/imazen/zenanalyze
 [zenpredict]: https://github.com/imazen/zenanalyze
 [zenpicker]: https://github.com/imazen/zenanalyze
 [zenanalyze-api]: https://github.com/imazen/zenanalyze
-[codec-corpus]: https://github.com/imazen/codec-corpus
 [imazen-26]: https://github.com/imazen/imazen-26
-[zenbench]: https://github.com/imazen/zenbench
 [archmage]: https://github.com/imazen/archmage
 [magetypes]: https://github.com/imazen/archmage
+[magemath]: https://github.com/imazen/archmage
 [enough]: https://github.com/imazen/enough
+[how-far]: https://github.com/imazen/how-far
+[how-far-really]: https://github.com/imazen/how-far
 [whereat]: https://github.com/lilith/whereat
+[zenbench]: https://github.com/imazen/zenbench
+[winarm-cpufeatures]: https://github.com/imazen/winarm-cpufeatures
 [cargo-copter]: https://github.com/imazen/cargo-copter
-[zenutils]: https://github.com/imazen/zenutils
+[cargo-read]: https://github.com/imazen/cargo-read
 [Imageflow]: https://github.com/imazen/imageflow
 [Imageflow Server]: https://github.com/imazen/imageflow-dotnet-server
 [ImageResizer]: https://github.com/imazen/resizer

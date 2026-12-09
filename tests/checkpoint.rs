@@ -987,15 +987,64 @@ fn checkpoint_getters_error_bounds_near_optimal_standard_and_peak_multi_block() 
     assert!(checked_bounds && saw_progress);
     roundtrip_zlib(&out23[..n23], &data);
 
-    // 2. Peak FullOptimal (effort 60, `peak_scoring = true`) on a multi-regime
-    //    >20 KiB input exercises multi-block dual-scored trajectory comparison
-    //    and mid-pass checkpoint serialization.
-    let mut multi = Vec::with_capacity(22 * 1024);
-    for i in 0..8192usize {
+    // 1b. NearOptimal `png(19)` (`effort = 19 < 23`, so `use_best_precode = false`)
+    //     exercises the standard precode cost and `flush_block` branches in
+    //     `exact_dynamic_block_bits`, `Checkpoint::write_deflate_to`, and early `Finish`.
+    let mut c19 = Compressor::new(CompressionLevel::png(19));
+    let mut out19 = vec![0u8; Compressor::zlib_compress_bound(data.len())];
+    let mut snap19 = Vec::new();
+    let n19 = c19
+        .zlib_compress_with_checkpoint(&data, &mut out19, Unstoppable, |ckpt| {
+            if ckpt.pass() == 1 {
+                snap19.resize(ckpt.zlib_bytes(), 0);
+                let w = ckpt.write_zlib_to(&mut snap19).unwrap();
+                assert_eq!(w, snap19.len());
+                CheckpointAction::Finish
+            } else {
+                CheckpointAction::Continue
+            }
+        })
+        .unwrap();
+    assert_eq!(&out19[..n19], &snap19[..]);
+    roundtrip_zlib(&out19[..n19], &data);
+
+    // 1c. FullOptimal `Compressor::clone()` after use (exercises `HuffmanScratch::clone`)
+    //     and `StripCompressor::compress_with_history_and_checkpoint` at FullOptimal.
+    let mut c31 = Compressor::new(CompressionLevel::new(31));
+    let mut out31 = vec![0u8; Compressor::zlib_compress_bound(2048)];
+    let n31 = c31
+        .zlib_compress(&data[..2048], &mut out31, Unstoppable)
+        .unwrap();
+    roundtrip_zlib(&out31[..n31], &data[..2048]);
+    let mut c31_clone = c31.clone();
+    let n31_b = c31_clone
+        .zlib_compress(&data[..2048], &mut out31, Unstoppable)
+        .unwrap();
+    assert_eq!(n31_b, n31);
+
+    let mut sc31 = StripCompressor::new(CompressionLevel::new(31));
+    let mut s_out31 = vec![0u8; StripCompressor::bound(2048)];
+    let sn31 = sc31
+        .compress_with_history_and_checkpoint(
+            StripHistory::new(&data[..1024]),
+            &data[1024..3072],
+            &mut s_out31,
+            StripKind::Final,
+            Unstoppable,
+            |_| CheckpointAction::Continue,
+        )
+        .unwrap();
+    roundtrip_deflate(&s_out31[..sn31], &data[1024..3072]);
+
+    // 2. Peak FullOptimal (effort 90, `peak_scoring = true`, `iterations >= 56`)
+    //    on a compact multi-regime input exercises `keep_standard` and Phase 3
+    //    dual-scored trajectory re-split comparison plus mid-pass checkpoints.
+    let mut multi = Vec::with_capacity(12 * 1024);
+    for i in 0..4096usize {
         multi.push(b"the quick brown fox jumps over the lazy dog; "[i % 45]);
     }
     let mut rng = 0x517C_C1B7_2722_0A95u64;
-    for i in 0..8192usize {
+    for i in 0..4096usize {
         if i % 6 == 0 {
             multi.extend_from_slice(&[0x00, 0x01, 0x02, 0xFF]);
         } else {
@@ -1003,21 +1052,21 @@ fn checkpoint_getters_error_bounds_near_optimal_standard_and_peak_multi_block() 
             multi.push(((rng >> 56) as u8) & 0x3F);
         }
     }
-    while multi.len() < 22 * 1024 {
+    while multi.len() < 12 * 1024 {
         multi.extend_from_slice(b"<div class=\"row\"><span>item</span></div>\n");
     }
-    multi.truncate(22 * 1024);
+    multi.truncate(12 * 1024);
 
-    let mut c60 = Compressor::new(CompressionLevel::new(60));
-    let mut out60 = vec![0u8; Compressor::zlib_compress_bound(multi.len())];
+    let mut c90 = Compressor::new(CompressionLevel::new(90));
+    let mut out90 = vec![0u8; Compressor::zlib_compress_bound(multi.len())];
     let mut peak_callbacks = 0usize;
-    let n60 = c60
-        .zlib_compress_with_checkpoint(&multi, &mut out60, Unstoppable, |ckpt| {
+    let n90 = c90
+        .zlib_compress_with_checkpoint(&multi, &mut out90, Unstoppable, |ckpt| {
             peak_callbacks += 1;
             assert!(ckpt.blocks_total() >= 1);
             CheckpointAction::Continue
         })
         .unwrap();
     assert!(peak_callbacks >= 2);
-    roundtrip_zlib(&out60[..n60], &multi);
+    roundtrip_zlib(&out90[..n90], &multi);
 }
