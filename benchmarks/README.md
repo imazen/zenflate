@@ -40,7 +40,7 @@ Historical runs record the versions used for those measurements.
 
 | Competitor | Version | Notes |
 |-----------|---------|-------|
-| [`libdeflater`](https://crates.io/crates/libdeflater) | 1.27.0 | C libdeflate bindings (the reference) |
+| [`libdeflater`](https://crates.io/crates/libdeflater) | 1.26.1 | C libdeflate bindings (pinned to 1.26.1 for portable Windows MSVC and i686 CI toolchains; historical Dec 5 runs below used 1.27.0) |
 | [`flate2`](https://crates.io/crates/flate2) | 1.1.11 | built with the `zlib-rs` backend (≈ zlib-rs, ~zero wrapper overhead) |
 | [`zlib-rs`](https://crates.io/crates/zlib-rs) | 0.6.9 | benched without the opt-in `avx512`/`vpclmulqdq` features |
 | [`miniz_oxide`](https://crates.io/crates/miniz_oxide) | 0.9 | direct |
