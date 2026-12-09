@@ -53,8 +53,6 @@ compress = ["alloc"]
 simd = ["dep:archmage", "dep:magetypes"]
 ## Wider AVX-512 checksum paths (implies simd).
 avx512 = ["simd", "archmage/avx512"]
-## Deprecated compatibility feature. All builds use the safe implementation.
-unchecked = []
 ## Enable `gzip_compress_parallel` and threaded tests.
 ## Disable for wasm32 runtimes without thread support.
 threads = ["std", "compress"]
@@ -99,6 +97,9 @@ zopfli = "0.8.3"
 
 [profile.release]
 debug = true
+
+[profile.test]
+opt-level = 2
 
 # The fuzz_api checks it replays call `gzip_compress_parallel`.
 [[test]]

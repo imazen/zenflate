@@ -19,6 +19,7 @@
   - Replaced `StripDecoder::new(source, is_first, capacity)` with explicit constructors `StripDecoder::first_strip(source)` and `StripDecoder::continuation_strip(source)`, plus builder methods `.with_capacity(usize)` (default 64 KiB, lazily allocated) and `.with_history(StripHistory<'_>)` for independent decoding of primed continuation strips.
 - **`Adler32Hasher` twin symmetry with `Crc32Hasher`:**
   - Renamed `Adler32Hasher::{write, finish, from_checksum}` to `update`, `finalize`, and `new_with_initial`, and added `Adler32Hasher::hash(&[u8]) -> u32` and `INITIAL = 1` (plus `Crc32Hasher::INITIAL = 0`). The `core::hash::Hasher` trait implementation is unchanged.
+- **Remove the deprecated no-op `unchecked` Cargo feature** (all builds unconditionally forbid unsafe code).
 
 ### Added
 
@@ -50,8 +51,7 @@
 
 ### Changed
 
-- All builds now forbid unsafe code. Existing Cargo manifests can continue
-  enabling `unchecked`, which is a deprecated compatibility flag.
+- All builds now unconditionally forbid unsafe code.
 - Make `Turbo` efforts `1..=4` progressive via distinct skip-update limits
   (`3/8/16/48`) instead of producing identical output across `e1..=4`.
 - Separate byte-identical `CompressionLevel::libdeflate(10..=12)` from native

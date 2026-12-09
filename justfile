@@ -9,20 +9,14 @@ test:
 conformance-full:
     ZENFLATE_CONFORMANCE=full cargo test --release --test conformance
 
-# Run all tests with the deprecated compatibility feature
-test-unchecked:
-    cargo test --features unchecked
-
 # Check + test every supported feature combination (decode-only, no-simd, no_std)
 check-features:
     cargo check --no-default-features
     cargo check --no-default-features --features alloc
     cargo check --no-default-features --features std
     cargo check --no-default-features --features compress
-    cargo check --no-default-features --features compress,unchecked
     cargo check --no-default-features --features compress,simd
     cargo check --no-default-features --features simd,avx512,std
-    cargo check --no-default-features --features std,unchecked
     cargo test --lib --no-default-features --features std
     cargo test --lib --no-default-features --features compress,std,threads
 
@@ -30,18 +24,13 @@ check-features:
 bench:
     cargo bench
 
-# Run all benchmarks with the deprecated compatibility feature
-bench-unchecked:
-    cargo bench --features unchecked
-
 # Smoke-test every benchmark arm (full corpus inputs).
 bench-smoke:
     ZENFLATE_BENCH_SMOKE=1 cargo test --release --bench checksum_tiers --bench corpus --bench throughput
 
-# Run clippy (both feature sets)
+# Run clippy
 clippy:
-    cargo clippy --all-targets -- -D warnings
-    cargo clippy --all-targets --features unchecked -- -D warnings
+    cargo clippy --all-targets --all-features -- -D warnings
 
 # Format check + regenerate the public-API surface snapshots (docs/public-api/).
 # The snapshot runner lives in the standalone apidoc/ package, so it is never
@@ -64,35 +53,34 @@ fmt-fix:
 
 # Profile compression with callgrind (level and data type)
 callgrind level data:
-    cargo build --release --features unchecked --example compress_file 2>/dev/null || \
-    cargo bench --no-run --features unchecked
+    cargo build --release --example compress_file 2>/dev/null || \
+    cargo bench --no-run
     @echo "Running callgrind for L{{level}} {{data}}..."
     mkdir -p "$HOME/tmp"
     valgrind --tool=callgrind --callgrind-out-file="$HOME/tmp/callgrind-L{{level}}-{{data}}.out" \
-        cargo bench --features unchecked -- "compress/{{data}}/zenflate/L{{level}}" --profile-time 1
+        cargo bench -- "compress/{{data}}/zenflate/L{{level}}" --profile-time 1
 
 # Profile compression with cachegrind
 cachegrind level data:
     @echo "Running cachegrind for L{{level}} {{data}}..."
     mkdir -p "$HOME/tmp"
     valgrind --tool=cachegrind --cachegrind-out-file="$HOME/tmp/cachegrind-L{{level}}-{{data}}.out" \
-        cargo bench --features unchecked -- "compress/{{data}}/zenflate/L{{level}}" --profile-time 1
+        cargo bench -- "compress/{{data}}/zenflate/L{{level}}" --profile-time 1
 
 # Check everything (tests + clippy + fmt)
-check: fmt clippy test test-unchecked check-features
+check: fmt clippy test check-features
 
 # Build benchmarks without running (CI verification)
 bench-check:
     cargo bench --no-run
-    cargo bench --no-run --features unchecked
 
 # Run a specific benchmark group
 bench-group group:
-    cargo bench --features unchecked -- "{{group}}"
+    cargo bench -- "{{group}}"
 
 # Run corpus benchmarks (Canterbury, Silesia, photos)
 bench-corpus:
-    cargo bench --bench corpus --features unchecked
+    cargo bench --bench corpus
 
 # Download corpus files (Canterbury + Silesia) if not cached
 corpus-download:
@@ -155,16 +143,16 @@ check-docs:
 
 # Interpret the dynamic-header regression while retaining its Rust assertions
 miri-header:
-    cargo +nightly miri test --features unchecked --lib dynamic_header_with_every_precode_symbol_decodes
+    cargo +nightly miri test --lib dynamic_header_with_every_precode_symbol_decodes
 
 # PNG ladder through whole-buffer, incremental, segmented and reuse checks.
 test-conformance-png:
     cargo test --release --test conformance png_levels
 
-# Bounded unsafe byte access and compression caller checks (also in native tests).
+# Bounded byte access and compression caller checks (also in native tests).
 miri-focused:
-    cargo +nightly miri test --no-default-features --features std,compress,unchecked --lib miri_tests:: -- --nocapture
-    cargo +nightly miri test --no-default-features --features std,compress,unchecked --lib dynamic_header_with_every_precode_symbol_decodes
+    cargo +nightly miri test --no-default-features --features std,compress --lib miri_tests:: -- --nocapture
+    cargo +nightly miri test --no-default-features --features std,compress --lib dynamic_header_with_every_precode_symbol_decodes
 
 # Required local publication checks; packaging verifies the distributable crate.
 release-check:
@@ -172,14 +160,6 @@ release-check:
     cargo test --doc
     cargo semver-checks --baseline-version 0.4.1
     cargo package
-
-# Repeatable safe/unchecked comparison on a fixed subset of vs_png inputs.
-compare-unchecked inputs results:
-    bash scripts/compare-unchecked.sh {{inputs}} {{results}}
-
-# Aggregate paired timings and verify every expected input and encoded size.
-summarize-unchecked results:
-    python3 scripts/summarize-unchecked.py {{results}}
 
 # Shared table builders; independent miniz stop-position oracle and original regressions.
 metadata-scan-check:

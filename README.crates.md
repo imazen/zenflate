@@ -136,7 +136,6 @@ Adler-32 and CRC-32 are available standalone with runtime-dispatched SIMD (AVX2 
 | `avx512` | yes | AVX-512 SIMD tiers (implies `simd`) |
 | `threads` | yes | `gzip_compress_parallel` (disable for single-threaded `wasm32`) |
 | `scan` | no | Count-only DEFLATE/zlib stream inspection without materializing decoded bytes |
-| `unchecked` | no | Deprecated no-op compatibility flag; every build uses safe Rust |
 
 For a minimal, fast-to-compile decode-only build (two tiny pure-Rust dependencies: `enough` and `how-far`; no proc macros, no SIMD):
 

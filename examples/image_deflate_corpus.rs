@@ -297,9 +297,8 @@ fn main() {
     let levels = [6u32, 12u32]; // L12 vs zlib-rs's clamped L9 = matched max effort
 
     println!(
-        "image-DEFLATE corpus: zenflate {} (unchecked={}) vs zlib-rs 0.6",
-        env!("CARGO_PKG_VERSION"),
-        cfg!(feature = "unchecked")
+        "image-DEFLATE corpus: zenflate {} vs zlib-rs 0.6",
+        env!("CARGO_PKG_VERSION")
     );
     println!(
         "corpus: {corpus}  (per-class={per_class}, center-crop ≤{} MP)",

@@ -98,7 +98,6 @@
 //! | `avx512` | yes | AVX-512 SIMD tiers (implies `simd`) |
 //! | `threads` | yes | [`Compressor::gzip_compress_parallel()`][Compressor-gzip_compress_parallel] (implies `compress`) |
 //! | `scan` | no | Count-only stream inspection |
-//! | `unchecked` | no | Deprecated compatibility feature. |
 //!
 //! Every build enforces `#![forbid(unsafe_code)]` in this crate.
 //!

@@ -148,10 +148,9 @@ impl MwcRng {
 
 /// All near-optimal-specific state, separate from the main Compressor.
 ///
-/// Large per-block tables are heap-backed Vecs in both feature configurations;
-/// the binary tree matchfinder owns boxed fixed-size arrays. The safe DP loop
-/// borrows fixed-size views into its tables. `unchecked` changes access patterns,
-/// not this storage layout.
+/// Large per-block tables are heap-backed Vecs; the binary tree matchfinder
+/// owns boxed fixed-size arrays. The safe DP loop borrows fixed-size views
+/// into its tables.
 #[derive(Clone)]
 pub(crate) struct NearOptimalState {
     /// Binary tree matchfinder.
