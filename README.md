@@ -29,7 +29,7 @@ Most Rust codebases end up stitching together separate crates for fast online co
 
 ```toml
 [dependencies]
-zenflate = "0.6.0"
+zenflate = "0.6.1"
 ```
 
 Compress and decompress an in-memory buffer in two lines (`zlib_compress` / `zlib_decompress` have the exact same signature):
@@ -149,7 +149,7 @@ For a minimal, fast-to-compile decode-only build (two tiny pure-Rust dependencie
 
 ```toml
 [dependencies]
-zenflate = { version = "0.6.0", default-features = false, features = ["std"] }
+zenflate = { version = "0.6.1", default-features = false, features = ["std"] }
 ```
 
 Pure `no_std` without `alloc` (`default-features = false`) supports stack-allocated whole-buffer decompression and scalar checksums with a single dependency (`enough`).

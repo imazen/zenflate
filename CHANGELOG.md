@@ -8,6 +8,21 @@
 
 (none)
 
+## [0.6.1] - 2026-12-10
+
+### Fixed
+
+- **Atomic incremental rollback on failure:** `Compressor::deflate_compress_incremental` now restores compressor state when returning `InsufficientSpace` or `Stopped`, preventing a failed retry from leaving a slid `incremental_base_offset` or forward hash-chain entries behind (with zero snapshotting overhead for `Unstoppable` calls given a bound-sized output slice).
+- **Streaming gzip headers over 32 KiB:** `StreamDecompressor::gzip` now streams arbitrary-size RFC 1952 `FEXTRA`, `FNAME`, `FCOMMENT`, and `FHCRC` header fields instead of failing when a header exceeds the input staging buffer, with cooperative `Stop` polling during header consumption.
+- **Full-optimal match-cache skip-hash replay:** Record iteration-0 long-repetition (`same > 516`) shortcut positions and replay exact 258-byte jumps on cached full-optimal iterations instead of falling through to a stale hash chain.
+- **Full-optimal cancellation responsiveness:** Tighten cooperative `Stop` and `TimeBudget` polling across greedy/DP passes (128-position stride, closing `< 16 KiB` cached DP blind spots), match-cache warmup (8,192 positions), exhaustive block-split search (every 16 probes), and between emitted blocks and sub-blocks.
+- **Incremental & streaming edge guards:** Reject `data.len() < incremental_pos` on final `deflate_compress_incremental` calls instead of panicking, validate compression-level parity in `Compressor::restore`, treat `maxblocks == 0` as unlimited in LZ77 block splitting, harden `flush_bits!` overflow state reset, and tighten checked overread bit-buffer purging in `StreamDecompressor`.
+
+### Documentation & Testing
+
+- Update `TimeBudget` full-optimal polling granularity docs and `CompressionLevel::png` incremental doc notes.
+- Add regression tests for `> 32 KiB` run-embedded skip-hash replay, `< 16 KiB` cached DP cancellation, incremental `InsufficientSpace`/`Stopped` rollback, `RAW -> CMP` multi-block transitions, `> 32 KiB` streaming gzip headers, and expanded `fuzz_api` coverage.
+
 ## [0.6.0] - 2026-12-09
 
 ### Breaking changes
