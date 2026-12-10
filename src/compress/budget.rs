@@ -83,13 +83,14 @@ enum ClockInstant {
 ///   refinement pass. On expiry mid-DP, the best completed DP parse for the
 ///   current block is flushed; on expiry during matchfinding, the remaining
 ///   tail is emitted as stored blocks.
-/// - **Full-optimal (`new(31..=200)`, `png(31..=200)`)**: every 16 KiB of
-///   input, every 1,024 hash-chain steps (and 32,768 cumulative steps), every
-///   block-split probe, and every squeeze iteration. On expiry, Phase 1
-///   completes any remaining greedy seed tail as literals, Phase 2 keeps the
-///   best parse found per block (or its greedy seed without allocating
-///   further match caches), Phase 3 re-splitting is skipped, and Phase 4
-///   encodes the resulting blocks linearly.
+/// - **Full-optimal (`new(31..=200)`, `png(31..=200)`)**: every 128 input
+///   positions (and every 8,192 warmup positions), every 1,024 hash-chain steps
+///   (and 32,768 cumulative steps), every 16 exhaustive block-split probes (or
+///   every coarse probe), every squeeze iteration, and between emitted blocks.
+///   On expiry, Phase 1 completes any remaining greedy seed tail as literals,
+///   Phase 2 keeps the best parse found per block (or its greedy seed without
+///   allocating further match caches), Phase 3 re-splitting is skipped, and
+///   Phase 4 encodes the resulting blocks linearly.
 ///
 /// Wrapper headers and trailers (zlib Adler-32, gzip CRC-32 + ISIZE) are
 /// always computed and written in full on timeout, and the output always fits

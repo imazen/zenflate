@@ -398,6 +398,14 @@ fn get_match(scan_arr: &[u8], match_arr: &[u8]) -> usize {
     max_prefix_len
 }
 
+/// Positions between `stop` polls in the position loops of `greedy` and
+/// `get_best_lengths`. Matches `zenzop`'s stride so cached DP passes (where
+/// `steps == 0` keeps `chain_work` at zero) still bound cancellation latency
+/// well below 20 ms on small and large blocks alike.
+const STOP_POS_STRIDE: usize = 128;
+/// Positions between `stop` polls in the hash-table warmup loops of `greedy`
+/// and `get_best_lengths` (up to `WINDOW_SIZE` cheap hash updates).
+const STOP_WARMUP_STRIDE: usize = 8192;
 /// Hash-chain steps between `stop` polls inside `find_longest_match_loop`.
 /// A single call can consume the whole `MAX_CHAIN_HITS` budget on adversarial
 /// input, so the position-stride checks in the callers cannot bound latency
@@ -615,10 +623,11 @@ impl Lz77Store {
         self.pos.push(pos as u32);
     }
 
-    /// Greedy seed parse. `stop` is polled every `STOP_CHECK_INTERVAL` input
-    /// positions. `Cancelled` aborts immediately; `TimedOut` finishes the
-    /// remaining range as literals (the fastest valid store completion) so
-    /// the caller can still return a coherent result.
+    /// Greedy seed parse. `stop` is polled every `STOP_POS_STRIDE` input
+    /// positions (and every `STOP_WARMUP_STRIDE` warmup positions).
+    /// `Cancelled` aborts immediately; `TimedOut` finishes the remaining range
+    /// as literals (the fastest valid store completion) so the caller can still
+    /// return a coherent result.
     fn greedy(
         &mut self,
         in_data: &[u8],
@@ -632,9 +641,18 @@ impl Lz77Store {
         let windowstart = instart.saturating_sub(WINDOW_SIZE);
         let mut h = ZopfliHash::new();
         let arr = &in_data[..inend];
+        let mut literal_tail = false;
         h.warmup(arr, windowstart, inend);
-        for i in windowstart..instart {
-            h.update(arr, i);
+        let mut next_warmup_check = windowstart.saturating_add(STOP_WARMUP_STRIDE);
+        for wi in windowstart..instart {
+            h.update(arr, wi);
+            if wi >= next_warmup_check {
+                if soft(stop.check())?.is_none() {
+                    literal_tail = true;
+                    break;
+                }
+                next_warmup_check = wi.saturating_add(STOP_WARMUP_STRIDE);
+            }
         }
 
         // Use NoCache equivalent (just pass through to hash chain search)
@@ -642,17 +660,16 @@ impl Lz77Store {
         let mut prev_length: u32 = 0;
         let mut prev_match: u32 = 0;
         let mut match_available = false;
-        let mut next_stop_check = i + super::STOP_CHECK_INTERVAL;
-        let mut literal_tail = false;
+        let mut next_stop_check = i.saturating_add(STOP_POS_STRIDE);
         let mut chain_work = 0usize;
 
-        while i < inend {
+        while !literal_tail && i < inend {
             if i >= next_stop_check {
                 if soft(stop.check())?.is_none() {
                     literal_tail = true;
                     break;
                 }
-                next_stop_check = i + super::STOP_CHECK_INTERVAL;
+                next_stop_check = i.saturating_add(STOP_POS_STRIDE);
             }
             h.update(arr, i);
             // A deadline inside the chain search returns the best match so far.
@@ -1063,8 +1080,9 @@ fn get_cost_model_min_cost(cost_model: &CostModel) -> f64 {
 }
 
 #[allow(clippy::too_many_arguments)]
-/// `stop` is polled every `STOP_CHECK_INTERVAL` input positions; on `Err` the
-/// partial DP state is abandoned (the caller keeps the previous best store).
+/// `stop` is polled every `STOP_POS_STRIDE` input positions (and every
+/// `STOP_WARMUP_STRIDE` hash-warmup positions); on `Err` the partial DP state
+/// is abandoned (the caller keeps the previous best store).
 fn get_best_lengths(
     lmc: &mut MatchCache,
     in_data: &[u8],
@@ -1076,6 +1094,7 @@ fn get_best_lengths(
     length_array: &mut Vec<u16>,
     dist_array: &mut Vec<u16>,
     sublen: &mut Vec<u16>,
+    mut skip_starts: Option<&mut Vec<usize>>,
     skip_hash: bool,
     stop: Option<&dyn enough::Stop>,
 ) -> Result<f64, enough::StopReason> {
@@ -1091,13 +1110,22 @@ fn get_best_lengths(
 
     let arr = &in_data[..inend];
     if !skip_hash {
-        // Only iteration 0 needs full hash chain setup.
-        // On cached iterations (skip_hash=true), all match lookups return from
-        // cache — neither hash chains nor the `same` array are needed.
+        // Only iteration 0 (or non-complete-cache passes) needs full hash chain
+        // setup. Clear and re-record long-run skip positions so cached
+        // iterations replay the exact same 258-byte jumps without consulting
+        // a stale hash table.
+        if let Some(starts) = skip_starts.as_deref_mut() {
+            starts.clear();
+        }
         h.reset();
         h.warmup(arr, windowstart, inend);
-        for i in windowstart..instart {
-            h.update(arr, i);
+        let mut next_warmup_check = windowstart.saturating_add(STOP_WARMUP_STRIDE);
+        for wi in windowstart..instart {
+            h.update(arr, wi);
+            if wi >= next_warmup_check {
+                stop.check()?;
+                next_warmup_check = wi.saturating_add(STOP_WARMUP_STRIDE);
+            }
         }
     }
 
@@ -1108,37 +1136,58 @@ fn get_best_lengths(
     costs[0] = 0.0;
 
     let mut i = instart;
+    let mut skip_idx = 0usize;
     sublen.resize(MAX_MATCH + 1, 0);
     let mincost = get_cost_model_min_cost(cost_model);
-    let mut next_stop_check = i + super::STOP_CHECK_INTERVAL;
+    let mut next_stop_check = i.saturating_add(STOP_POS_STRIDE);
     let mut chain_work = 0usize;
 
     while i < inend {
         if i >= next_stop_check {
             stop.check()?;
-            next_stop_check = i + super::STOP_CHECK_INTERVAL;
+            next_stop_check = i.saturating_add(STOP_POS_STRIDE);
         }
         let mut j = i - instart;
-        if !skip_hash {
+        if skip_hash {
+            // Replay the exact long-repetition 258-byte jumps recorded on the
+            // uncached pass; those skipped positions were never stored in `lmc`.
+            if skip_starts
+                .as_deref()
+                .and_then(|s| s.get(skip_idx).copied())
+                == Some(i)
+            {
+                skip_idx += 1;
+                let symbolcost = cost_model.cost(MAX_MATCH, 1);
+                for _ in 0..MAX_MATCH {
+                    costs[j + MAX_MATCH] = costs[j] + symbolcost as f32;
+                    length_array[j + MAX_MATCH] = MAX_MATCH as u16;
+                    dist_array[j + MAX_MATCH] = 1;
+                    i += 1;
+                    j += 1;
+                }
+            }
+        } else {
             h.update(arr, i);
-        }
 
-        // Skip optimization for long repetitions.
-        // Skip this shortcut on cached iterations — `same` is not maintained.
-        if !skip_hash
-            && h.same[i & WINDOW_MASK] > MAX_MATCH as u16 * 2
-            && i > instart + MAX_MATCH + 1
-            && i + MAX_MATCH * 2 + 1 < inend
-            && h.same[(i - MAX_MATCH) & WINDOW_MASK] > MAX_MATCH as u16
-        {
-            let symbolcost = cost_model.cost(MAX_MATCH, 1);
-            for _ in 0..MAX_MATCH {
-                costs[j + MAX_MATCH] = costs[j] + symbolcost as f32;
-                length_array[j + MAX_MATCH] = MAX_MATCH as u16;
-                dist_array[j + MAX_MATCH] = 1;
-                i += 1;
-                j += 1;
-                h.update(arr, i);
+            // Skip optimization for long repetitions. Record each trigger so
+            // cached iterations replay the exact jump without hitting stale `h`.
+            if h.same[i & WINDOW_MASK] > MAX_MATCH as u16 * 2
+                && i > instart + MAX_MATCH + 1
+                && i + MAX_MATCH * 2 + 1 < inend
+                && h.same[(i - MAX_MATCH) & WINDOW_MASK] > MAX_MATCH as u16
+            {
+                if let Some(starts) = skip_starts.as_deref_mut() {
+                    starts.push(i);
+                }
+                let symbolcost = cost_model.cost(MAX_MATCH, 1);
+                for _ in 0..MAX_MATCH {
+                    costs[j + MAX_MATCH] = costs[j] + symbolcost as f32;
+                    length_array[j + MAX_MATCH] = MAX_MATCH as u16;
+                    dist_array[j + MAX_MATCH] = 1;
+                    i += 1;
+                    j += 1;
+                    h.update(arr, i);
+                }
             }
         }
 
@@ -1153,6 +1202,10 @@ fn get_best_lengths(
             &mut Some(sublen.as_mut_slice()),
             stop,
         )?;
+        debug_assert!(
+            !skip_hash || longest_match.from_cache || inend - i < MIN_MATCH,
+            "cached iteration missed MatchCache and queried stale ZopfliHash at pos {i}"
+        );
         chain_work += steps;
         if chain_work >= CHAIN_WORK_BUDGET {
             stop.check()?;
@@ -1439,15 +1492,13 @@ fn find_minimum<F: FnMut(usize) -> f64>(
     start: usize,
     end: usize,
     exhaustive_limit: usize,
-    peak: bool,
     stop: Option<&dyn Stop>,
 ) -> Result<(usize, f64), StopReason> {
-    let entry_exhaustive = if peak { 1024 } else { exhaustive_limit };
-    if end - start < entry_exhaustive {
+    if end - start < exhaustive_limit {
         let mut best = f64::INFINITY;
         let mut result = start;
         for (n, i) in (start..end).enumerate() {
-            if n & 31 == 0 {
+            if n & 15 == 0 {
                 stop.check()?;
             }
             let v = f(i);
@@ -1518,7 +1569,8 @@ fn blocksplit_lz77(
     let mut lend = lz77.size();
     let mut scratch = HuffmanScratch::new();
 
-    while maxblocks != 0 && numblocks < u32::from(maxblocks) {
+    // `maxblocks == 0` means unlimited (matching upstream Zopfli).
+    while maxblocks == 0 || numblocks < u32::from(maxblocks) {
         // On a deadline, keep the splits found so far.
         if soft(stop.check())?.is_none() {
             return Ok(());
@@ -1531,7 +1583,6 @@ fn blocksplit_lz77(
             lstart + 1,
             lend,
             exhaustive_limit,
-            peak,
             stop,
         ))?
         else {
@@ -1865,6 +1916,7 @@ fn lz77_optimal_fixed(
         &mut length_array,
         &mut dist_array,
         &mut sublen,
+        None,
         false,
         stop,
     ))?
@@ -1950,6 +2002,7 @@ fn lz77_optimal(
     let mut dist_array = Vec::new();
     let mut sublen = Vec::new();
     let mut path_buf = Vec::new();
+    let mut skip_starts = Vec::new();
 
     // Initialize from seed stats so even a 1-2 iteration Ultra post-pass has a
     // valid cost model if no main iteration beat the greedy seed.
@@ -1997,6 +2050,7 @@ fn lz77_optimal(
             &mut length_array,
             &mut dist_array,
             &mut sublen,
+            Some(&mut skip_starts),
             skip_hash,
             stop,
         ))?
@@ -2109,6 +2163,7 @@ fn lz77_optimal(
                     &mut length_array,
                     &mut dist_array,
                     &mut sublen,
+                    Some(&mut skip_starts),
                     ultra_skip_hash,
                     stop,
                 ))?
@@ -2241,21 +2296,21 @@ impl FullOptimalConfig {
             60..=75 => Self {
                 iterations: u64::from(28 + (effort - 60) * 2),
                 max_blocks: 15,
-                exhaustive_split_limit: 20,
+                exhaustive_split_limit: 1024,
                 phase3_resplit: true,
                 peak_scoring: true,
             },
             76..=199 => Self {
                 iterations: u64::from(effort - 16),
                 max_blocks: 15,
-                exhaustive_split_limit: if effort >= 120 { 48 } else { 32 },
+                exhaustive_split_limit: 1024,
                 phase3_resplit: true,
                 peak_scoring: true,
             },
             _ => Self {
                 iterations: PEAK_ITERATIONS,
                 max_blocks: 15,
-                exhaustive_split_limit: 48,
+                exhaustive_split_limit: 1024,
                 phase3_resplit: true,
                 peak_scoring: true,
             },
@@ -2606,6 +2661,9 @@ pub(crate) fn compress_full_optimal(
     let mut runs_guard = RunsGuard::new();
     let mut byte_offset = 0usize;
     for (bi, &(lz_start, lz_end)) in block_ranges.iter().enumerate() {
+        // Hard cancellation aborts between flushed blocks; a deadline still
+        // emits the completed stream.
+        soft(stop.check()).map_err(CompressionError::Stopped)?;
         let is_final_block = is_final && bi == block_ranges.len() - 1;
 
         // Extract the sub-store for this block
@@ -2698,6 +2756,7 @@ fn flush_lz77_block(
         let mut item_start = 0usize;
         let mut byte_offset = block_start;
         while item_start < store.size() {
+            soft(stop.check()).map_err(CompressionError::Stopped)?;
             let item_end = (item_start + MAX_ITEMS_PER_BLOCK).min(store.size());
             let sub = store.sub_store(item_start, item_end);
             let last = item_end == store.size();
@@ -3153,5 +3212,112 @@ mod tests {
         .best;
         let covered: usize = store.litlens.iter().map(|ll| ll.size()).sum();
         assert_eq!(covered, data.len(), "best-so-far store has gaps");
+    }
+
+    /// Embedded >516-byte identical-byte run inside a >32 KiB block: iter 0
+    /// triggers the `h.same` 258-byte jump without caching the skipped indices,
+    /// and the trailing bytes wrap `ZopfliHash` past `WINDOW_SIZE`. Cached
+    /// iterations (`skip_hash = true`) must replay the exact jumps without
+    /// missing `MatchCache` or querying stale hash chains.
+    #[test]
+    fn skip_hash_replays_long_run_shortcuts_on_large_block() {
+        let mut data = Vec::with_capacity(42 * 1024);
+        // Short structured prefix before the run.
+        for i in 0..512u32 {
+            data.push(((i * 17 + 3) & 0xFF) as u8);
+        }
+        // >516-byte identical-byte run triggers the `h.same` shortcut on iter 0.
+        data.resize(data.len() + 1400, 0x5Au8);
+        // >32 KiB of varied bytes so `ZopfliHash` wraps over the run's hash slots
+        // by the end of iter 0, while keeping per-position sublen runs well
+        // within `MatchCache`'s capacity (`sublen_complete == true`).
+        let mut state = 0x1234_5678u32;
+        while data.len() < 42 * 1024 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            data.push((state >> 24) as u8);
+        }
+
+        // Run full-optimal compression (6 iterations -> 5 cached passes + ultra pass).
+        let store = super::lz77_optimal(&data, 0, data.len(), 6, false, false, None, None, None)
+            .expect("full-optimal parse must succeed")
+            .best;
+        let covered: usize = store.litlens.iter().map(|ll| ll.size()).sum();
+        assert_eq!(covered, data.len());
+
+        // Round-trip through the public API at effort 35 (7 iterations) as well.
+        let mut comp = crate::Compressor::new(crate::CompressionLevel::new(35));
+        let mut out = vec![0u8; crate::Compressor::deflate_compress_bound(data.len())];
+        let n = comp
+            .deflate_compress(&data, &mut out, enough::Unstoppable)
+            .expect("effort 35 compress must succeed");
+        let mut decomp = crate::Decompressor::new();
+        let mut round = vec![0u8; data.len()];
+        let res = decomp
+            .deflate_decompress(&out[..n], &mut round, enough::Unstoppable)
+            .expect("decompress must succeed");
+        assert_eq!(res.output_written, data.len());
+        assert_eq!(round, data);
+    }
+
+    /// Cached DP passes on blocks smaller than 16 KiB must still poll `stop`
+    /// every `STOP_POS_STRIDE` (128) positions rather than running an entire
+    /// block unpolled.
+    #[test]
+    fn full_optimal_polls_cached_dp_below_16k() {
+        let data: Vec<u8> = (0..8192usize)
+            .map(|i| ((i * 29 + (i / 17)) & 0xFF) as u8)
+            .collect();
+        let stop = FailAfter::new(u32::MAX, enough::StopReason::Cancelled);
+        let _ = super::lz77_optimal(
+            &data,
+            0,
+            data.len(),
+            4,
+            false,
+            false,
+            None,
+            Some(&stop),
+            None,
+        )
+        .expect("untriggered stop must complete");
+        // 8192 / 128 = 64 position polls per pass across greedy + 4 DP + ultra
+        // -> well over 200 polls (previously < 10 because stride was 16384).
+        assert!(
+            stop.count() >= 200,
+            "expected >= 200 mid-pass polls on 8 KiB input, got {}",
+            stop.count()
+        );
+    }
+
+    /// `maxblocks == 0` in `blocksplit_lz77` must mean unlimited (upstream Zopfli
+    /// semantics), not "produce zero splits".
+    #[test]
+    fn blocksplit_lz77_maxblocks_zero_means_unlimited() {
+        let mut data = Vec::with_capacity(16 * 1024);
+        data.extend(core::iter::repeat_n(b'A', 4096));
+        data.extend((0..4096u32).map(|i| i.wrapping_mul(2_654_435_761) as u8));
+        data.extend(core::iter::repeat_n(b'Z', 4096));
+        data.extend((0..4096u32).map(|i| (i % 5) as u8));
+
+        let mut sp_zero = Vec::new();
+        super::blocksplit(&data, 0, data.len(), 0, &mut sp_zero, 1024, true, None).unwrap();
+        let mut sp_big = Vec::new();
+        super::blocksplit(
+            &data,
+            0,
+            data.len(),
+            u16::MAX,
+            &mut sp_big,
+            1024,
+            true,
+            None,
+        )
+        .unwrap();
+        let mut sp_one = Vec::new();
+        super::blocksplit(&data, 0, data.len(), 1, &mut sp_one, 1024, true, None).unwrap();
+
+        assert_eq!(sp_zero, sp_big, "maxblocks=0 must equal unlimited");
+        assert!(!sp_zero.is_empty(), "varied data must split");
+        assert!(sp_one.is_empty(), "maxblocks=1 must produce no splits");
     }
 }
