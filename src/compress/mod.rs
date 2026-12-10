@@ -295,8 +295,9 @@ impl CompressionLevel {
     /// matching (`png(10..=18)` → `png(9)`), and lazy to near-optimal
     /// (`png(19..)` → `png(18)`).
     ///
-    /// Not supported by the incremental API
-    /// ([`deflate_compress_incremental`](Compressor::deflate_compress_incremental)).
+    /// Incremental compression
+    /// ([`deflate_compress_incremental`](Compressor::deflate_compress_incremental))
+    /// supports `png(10..=18)`; other `png()` efforts are not supported incrementally.
     ///
     /// ```
     /// use zenflate::{Compressor, CompressionLevel, Unstoppable};
@@ -801,6 +802,7 @@ pub struct Compressor {
 /// // ... try filter B from the same starting state ...
 /// ```
 pub struct CompressorSnapshot {
+    level: CompressionLevel,
     freqs: DeflateFreqs,
     split_stats: BlockSplitStats,
     codes: DeflateCodes,
@@ -826,6 +828,7 @@ impl core::fmt::Debug for CompressorSnapshot {
 impl Clone for CompressorSnapshot {
     fn clone(&self) -> Self {
         Self {
+            level: self.level,
             freqs: self.freqs.clone(),
             split_stats: self.split_stats.clone(),
             codes: self.codes.clone(),
@@ -1053,6 +1056,7 @@ impl Compressor {
     #[must_use]
     pub fn snapshot(&self) -> CompressorSnapshot {
         CompressorSnapshot {
+            level: self.level,
             freqs: self.freqs.clone(),
             split_stats: self.split_stats.clone(),
             codes: self.codes.clone(),
@@ -1071,6 +1075,11 @@ impl Compressor {
     /// operations never happened. The snapshot must have been created from
     /// a compressor with the same configuration (level, strategy).
     pub fn restore(&mut self, snap: CompressorSnapshot) {
+        assert_eq!(
+            self.level, snap.level,
+            "CompressorSnapshot created for {:?} cannot be restored into {:?}",
+            snap.level, self.level
+        );
         self.freqs = snap.freqs;
         self.split_stats = snap.split_stats;
         self.codes = snap.codes;
@@ -1610,47 +1619,72 @@ impl Compressor {
             return Ok(0); // nothing new to compress
         }
 
+        let strategy = self.level.strategy();
+        if !matches!(
+            strategy,
+            InternalStrategy::HtGreedy
+                | InternalStrategy::Greedy
+                | InternalStrategy::Lazy
+                | InternalStrategy::Lazy2
+        ) {
+            // StaticTurbo/Turbo/FastHt/Store/NearOptimal/FullOptimal/Png* not supported incrementally
+            return Err(CompressionError::InsufficientSpace);
+        }
+
         let mut os = OutputBitstream::new(output);
         // Bits left over from the previous call come first.
         os.bitbuf = self.incremental_bitbuf;
         os.bitcount = self.incremental_bitcount;
 
         let stop = (&stop as &dyn enough::Stop).live();
-        match self.level.strategy() {
-            InternalStrategy::HtGreedy => {
-                self.compress_incremental_ht(&mut os, data, new_start, is_final, stop)?;
+        if new_start < data.len() {
+            let new_len = data.len() - new_start;
+            // Only snapshot when failure (`Stopped` or `InsufficientSpace`) is
+            // possible; callers with `Unstoppable` and a bound-sized output
+            // buffer pay zero snapshot overhead.
+            let safe_bound = Self::deflate_compress_bound(new_len).saturating_add(16);
+            let rollback = (stop.is_some() || os.buf.len() < safe_bound).then(|| self.snapshot());
+
+            let compress_res = match strategy {
+                InternalStrategy::HtGreedy => {
+                    self.compress_incremental_ht(&mut os, data, new_start, is_final, stop)
+                }
+                InternalStrategy::Greedy | InternalStrategy::Lazy | InternalStrategy::Lazy2 => {
+                    self.compress_incremental_hc(&mut os, data, new_start, is_final, stop)
+                }
+                _ => unreachable!(),
+            };
+            if let Err(e) = compress_res {
+                if let Some(snap) = rollback {
+                    self.restore(snap);
+                }
+                return Err(e);
             }
-            InternalStrategy::Greedy | InternalStrategy::Lazy | InternalStrategy::Lazy2 => {
-                self.compress_incremental_hc(&mut os, data, new_start, is_final, stop)?;
-            }
-            _ => {
-                // StaticTurbo/Turbo/FastHt/Store/NearOptimal not supported incrementally
+
+            if os.overflow || (is_final && os.bitcount > 0 && os.pos >= os.buf.len()) {
+                if let Some(snap) = rollback {
+                    self.restore(snap);
+                }
                 return Err(CompressionError::InsufficientSpace);
             }
-        }
-
-        if is_final && new_start >= data.len() {
+        } else if is_final {
             // Nothing new on the final call: terminate the stream with an
             // empty final block (static Huffman, end-of-block only).
             os.add_bits(1, 1);
             os.add_bits(DEFLATE_BLOCKTYPE_STATIC_HUFFMAN, 2);
             os.add_bits(0, 7);
             os.flush_bits();
-        }
 
-        if os.overflow {
-            return Err(CompressionError::InsufficientSpace);
+            if os.overflow || (os.bitcount > 0 && os.pos >= os.buf.len()) {
+                return Err(CompressionError::InsufficientSpace);
+            }
         }
 
         if is_final {
             // Pad the last partial byte.
             if os.bitcount > 0 {
-                if os.pos < os.buf.len() {
-                    os.buf[os.pos] = os.bitbuf as u8;
-                    os.pos += 1;
-                } else {
-                    return Err(CompressionError::InsufficientSpace);
-                }
+                os.buf[os.pos] = os.bitbuf as u8;
+                os.pos += 1;
             }
             self.incremental_bitbuf = 0;
             self.incremental_bitcount = 0;
@@ -1661,7 +1695,7 @@ impl Compressor {
             self.incremental_bitcount = os.bitcount;
         }
 
-        self.incremental_pos = data.len();
+        self.incremental_pos = self.incremental_pos.max(data.len());
         Ok(os.pos)
     }
 
@@ -2091,7 +2125,7 @@ impl Compressor {
     ) -> Result<(), CompressionError> {
         let mut mf = self.ht_mf.take().unwrap_or_else(HtMatchfinder::new);
         self.reserve_greedy_sequences(
-            input.len() - new_start,
+            input.len().saturating_sub(new_start),
             FAST_SEQ_STORE_LENGTH,
             HT_MATCHFINDER_MIN_MATCH_LEN as usize,
         );
@@ -2123,7 +2157,7 @@ impl Compressor {
 
         // Feed new bytes to the matchfinder, one DEFLATE block per sequence
         // store: a single call may carry more than one block's worth.
-        while in_next < in_end {
+        while in_next < in_end && !os.overflow {
             stop.check()?;
             let in_block_begin = in_next;
             let mut seq_idx = 0;
@@ -2237,7 +2271,7 @@ impl Compressor {
             .unwrap_or_else(|| HcMatchfinder::new(false));
         if self.level.strategy() == InternalStrategy::Greedy {
             self.reserve_greedy_sequences(
-                input.len() - new_start,
+                input.len().saturating_sub(new_start),
                 SEQ_STORE_LENGTH,
                 DEFLATE_MIN_MATCH_LEN as usize,
             );
@@ -2287,7 +2321,7 @@ impl Compressor {
 
         // Feed new bytes, one DEFLATE block per sequence store: a single call
         // may carry more than one block's worth.
-        while in_next < in_end {
+        while in_next < in_end && !os.overflow {
             stop.check()?;
             let in_block_begin = in_next;
             let mut seq_idx = 0;
@@ -2796,6 +2830,8 @@ impl Compressor {
                                 bitbuf >>= 8;
                             } else {
                                 os.overflow = true;
+                                bitbuf = 0;
+                                bitcount = 0;
                                 break;
                             }
                         }
@@ -2884,11 +2920,13 @@ impl Compressor {
             }
 
             // Emit end-of-block symbol (static: 7 bits)
-            add_bits!(
-                sc.codewords_litlen[DEFLATE_END_OF_BLOCK as usize],
-                sc.lens_litlen[DEFLATE_END_OF_BLOCK as usize] as u32
-            );
-            flush_bits!();
+            if !os.overflow {
+                add_bits!(
+                    sc.codewords_litlen[DEFLATE_END_OF_BLOCK as usize],
+                    sc.lens_litlen[DEFLATE_END_OF_BLOCK as usize] as u32
+                );
+                flush_bits!();
+            }
 
             // Sync locals back
             os.bitbuf = bitbuf;
@@ -7802,5 +7840,186 @@ mod tests {
                 .unwrap();
             assert!(back == data, "e{effort}: roundtrip");
         }
+    }
+
+    /// Retrying `deflate_compress_incremental` after `InsufficientSpace` must
+    /// not leave mutated hash tables or a slid `incremental_base_offset` behind.
+    /// Tests both same-window (`< 32 KiB`, forward-position offset-0 hazard)
+    /// and post-slide (`> 32 KiB`, `incremental_base_offset > new_start` panic).
+    #[test]
+    fn incremental_short_buffer_recovery_preserves_state() {
+        for &(total_len, prefix_len) in &[(10_000usize, 1_000usize), (80_000, 1_000)] {
+            let data = incremental_test_data(total_len, 16);
+            for level in incremental_levels() {
+                // Uninterrupted reference stream.
+                let mut ref_c = Compressor::new(level);
+                let mut ref_stream = Vec::new();
+                let mut out = vec![0u8; Compressor::deflate_compress_bound(total_len) + 64];
+                let n1 = ref_c
+                    .deflate_compress_incremental(
+                        &data[..prefix_len],
+                        &mut out,
+                        false,
+                        enough::Unstoppable,
+                    )
+                    .unwrap();
+                ref_stream.extend_from_slice(&out[..n1]);
+                let n2 = ref_c
+                    .deflate_compress_incremental(&data, &mut out, true, enough::Unstoppable)
+                    .unwrap();
+                ref_stream.extend_from_slice(&out[..n2]);
+                assert_decodes_to(
+                    &ref_stream,
+                    &data,
+                    &alloc::format!("{level:?} ref {total_len}"),
+                );
+
+                // Same prefix, then fail with InsufficientSpace on step 2, then retry.
+                let mut c = Compressor::new(level);
+                let mut stream = Vec::new();
+                let m1 = c
+                    .deflate_compress_incremental(
+                        &data[..prefix_len],
+                        &mut out,
+                        false,
+                        enough::Unstoppable,
+                    )
+                    .unwrap();
+                stream.extend_from_slice(&out[..m1]);
+                assert_eq!(c.incremental_pos(), prefix_len);
+
+                for short_cap in [0usize, 1, 7, n2 / 2, n2.saturating_sub(1)] {
+                    let mut small = vec![0u8; short_cap];
+                    let err = c
+                        .deflate_compress_incremental(&data, &mut small, true, enough::Unstoppable)
+                        .unwrap_err();
+                    assert_eq!(err, CompressionError::InsufficientSpace);
+                    assert_eq!(c.incremental_pos(), prefix_len);
+                }
+
+                let m2 = c
+                    .deflate_compress_incremental(&data, &mut out, true, enough::Unstoppable)
+                    .unwrap();
+                stream.extend_from_slice(&out[..m2]);
+                assert_eq!(
+                    stream, ref_stream,
+                    "{level:?} len={total_len}: retry after InsufficientSpace diverged"
+                );
+                assert_decodes_to(
+                    &stream,
+                    &data,
+                    &alloc::format!("{level:?} retry {total_len}"),
+                );
+            }
+        }
+    }
+
+    /// Retrying `deflate_compress_incremental` after `Stopped` must produce the
+    /// exact same stream as an uninterrupted incremental compression.
+    #[test]
+    fn incremental_stopped_recovery_preserves_state() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CancelAfter(AtomicUsize);
+        impl enough::Stop for CancelAfter {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                match self.0.load(Ordering::Relaxed) {
+                    0 => Err(enough::StopReason::Cancelled),
+                    n => {
+                        self.0.store(n - 1, Ordering::Relaxed);
+                        Ok(())
+                    }
+                }
+            }
+        }
+
+        let data = incremental_test_data(80_000, 16);
+        let prefix_len = 2_000;
+        for level in incremental_levels() {
+            let mut ref_c = Compressor::new(level);
+            let mut ref_stream = Vec::new();
+            let mut out = vec![0u8; Compressor::deflate_compress_bound(data.len()) + 64];
+            let n1 = ref_c
+                .deflate_compress_incremental(
+                    &data[..prefix_len],
+                    &mut out,
+                    false,
+                    enough::Unstoppable,
+                )
+                .unwrap();
+            ref_stream.extend_from_slice(&out[..n1]);
+            let n2 = ref_c
+                .deflate_compress_incremental(&data, &mut out, true, enough::Unstoppable)
+                .unwrap();
+            ref_stream.extend_from_slice(&out[..n2]);
+
+            let mut c = Compressor::new(level);
+            let mut stream = Vec::new();
+            let m1 = c
+                .deflate_compress_incremental(
+                    &data[..prefix_len],
+                    &mut out,
+                    false,
+                    enough::Unstoppable,
+                )
+                .unwrap();
+            stream.extend_from_slice(&out[..m1]);
+
+            for after in [0usize, 1, 2, 3] {
+                let stop = CancelAfter(AtomicUsize::new(after));
+                let err = c
+                    .deflate_compress_incremental(&data, &mut out, true, &stop)
+                    .unwrap_err();
+                assert_eq!(
+                    err,
+                    CompressionError::Stopped(enough::StopReason::Cancelled),
+                    "{level:?} cancel after {after}"
+                );
+                assert_eq!(c.incremental_pos(), prefix_len);
+            }
+
+            let m2 = c
+                .deflate_compress_incremental(&data, &mut out, true, enough::Unstoppable)
+                .unwrap();
+            stream.extend_from_slice(&out[..m2]);
+            assert_eq!(
+                stream, ref_stream,
+                "{level:?}: retry after Stopped diverged"
+            );
+            assert_decodes_to(&stream, &data, &alloc::format!("{level:?} stop retry"));
+        }
+    }
+
+    /// Calling `deflate_compress_incremental(..., is_final = true)` with a
+    /// slice shorter than `incremental_pos` must terminate cleanly instead of
+    /// panicking on `input.len() - new_start`.
+    #[test]
+    fn incremental_final_with_shorter_slice_does_not_panic() {
+        let data = incremental_test_data(2_048, 16);
+        for level in incremental_levels() {
+            let mut c = Compressor::new(level);
+            let mut out = vec![0u8; Compressor::deflate_compress_bound(data.len()) + 64];
+            let mut stream = Vec::new();
+            let n1 = c
+                .deflate_compress_incremental(&data, &mut out, false, enough::Unstoppable)
+                .unwrap();
+            stream.extend_from_slice(&out[..n1]);
+
+            let n2 = c
+                .deflate_compress_incremental(&data[..100], &mut out, true, enough::Unstoppable)
+                .unwrap();
+            assert!(n2 > 0, "{level:?}: final marker missing");
+            stream.extend_from_slice(&out[..n2]);
+            assert_decodes_to(&stream, &data, &alloc::format!("{level:?} shorter final"));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot be restored into")]
+    fn restore_mismatched_level_panics() {
+        let a = Compressor::new(CompressionLevel::new(15));
+        let mut b = Compressor::new(CompressionLevel::new(22));
+        let snap = a.snapshot();
+        b.restore(snap);
     }
 }

@@ -109,15 +109,17 @@ pub fn check(input: &Input) {
             (CompressionLevel::libdeflate(l), (1..=9).contains(&l))
         }
         p @ 45..=62 => {
-            // png(13..) uses new(13..)'s parsers.
+            // png(10..=18) uses the incremental lazy parser.
             let p = (p - 45) as u32;
-            (CompressionLevel::png(p), (13..=22).contains(&p))
+            (CompressionLevel::png(p), (10..=18).contains(&p))
         }
-        // Reserved (63).
-        r => {
-            let e = (r % 32) as u32;
-            (CompressionLevel::new(e), (10..=22).contains(&e))
-        }
+        // Reserved (63): reach png(18..=30) and full-optimal peak levels.
+        _ => match input.level >> 6 {
+            0 => (CompressionLevel::png(18), true),
+            1 => (CompressionLevel::png(24), false),
+            2 => (CompressionLevel::new(43), false),
+            _ => (CompressionLevel::new(60), false),
+        },
     };
     let data = if input.expand {
         expand(&input.data)
@@ -305,7 +307,88 @@ pub fn check(input: &Input) {
             }
             assert!(trailer == Some(adler), "{name}: strip decoder trailer");
         }
-        // Reserved (6..=7).
-        _ => {}
+        6 => {
+            // Incremental short-buffer and stop recovery: retry must match
+            // an uninterrupted incremental stream.
+            if !incremental_ok || data.len() < 2 {
+                return;
+            }
+            let half = data.len() / 2;
+            let mut ref_c = Compressor::new(level);
+            let mut out = vec![0u8; Compressor::deflate_compress_bound(data.len()) + 64];
+            let n1 = ref_c
+                .deflate_compress_incremental(&data[..half], &mut out, false, Unstoppable)
+                .unwrap();
+            let head = out[..n1].to_vec();
+            let n2 = ref_c
+                .deflate_compress_incremental(&data, &mut out, true, Unstoppable)
+                .unwrap();
+            let ref_tail = out[..n2].to_vec();
+
+            let mut c = Compressor::new(level);
+            let m1 = c
+                .deflate_compress_incremental(&data[..half], &mut out, false, Unstoppable)
+                .unwrap();
+            assert!(out[..m1] == head[..], "{name}: inc recovery prefix");
+            let mut small = vec![0u8; input.cap as usize % n2.max(1)];
+            let _ = c.deflate_compress_incremental(&data, &mut small, true, Unstoppable);
+            let stop = StopAfter(AtomicUsize::new(input.stop_after as usize % 4));
+            let _ = c.deflate_compress_incremental(&data, &mut out, true, &stop);
+            if c.incremental_pos() == half {
+                let m2 = c
+                    .deflate_compress_incremental(&data, &mut out, true, Unstoppable)
+                    .unwrap();
+                assert!(out[..m2] == ref_tail[..], "{name}: inc recovery tail");
+                decodes_to(
+                    &[head, out[..m2].to_vec()].concat(),
+                    &data,
+                    &format!("{name} inc recovery"),
+                );
+            }
+        }
+        7 => {
+            // Strip compression with history + StripDecoder::with_history.
+            if data.len() < 2 {
+                return;
+            }
+            let cut = (input.cap as usize % (data.len() - 1)) + 1;
+            let (s0, s1) = data.split_at(cut);
+            let mut sc = zenflate::png::StripCompressor::new(level);
+            let mut z0 = vec![0u8; zenflate::png::StripCompressor::bound(s0.len())];
+            let n0 = sc
+                .compress(s0, &mut z0, zenflate::png::StripKind::NonFinal, Unstoppable)
+                .unwrap();
+            let mut z1 = vec![0u8; zenflate::png::StripCompressor::bound(s1.len())];
+            let n1 = sc
+                .compress_with_history(
+                    zenflate::png::StripHistory::new(s0),
+                    s1,
+                    &mut z1,
+                    zenflate::png::StripKind::Final,
+                    Unstoppable,
+                )
+                .unwrap();
+            let mut z = sc.zlib_header().to_vec();
+            z.extend_from_slice(&z0[..n0]);
+            let s1_start = z.len();
+            z.extend_from_slice(&z1[..n1]);
+            z.extend_from_slice(&zenflate::adler32(1, &data).to_be_bytes());
+            zlib_decodes_to(&z, &data, &format!("{name} strip history"));
+
+            let mut d1 = zenflate::png::StripDecoder::continuation_strip(&z[s1_start..])
+                .with_history(zenflate::png::StripHistory::new(s0))
+                .with_capacity(1 << 12);
+            let mut got1 = Vec::new();
+            while !d1.is_done() {
+                let o = d1
+                    .fill()
+                    .unwrap_or_else(|e| panic!("{name}: strip history decode: {e:?}"));
+                let m = o.len();
+                got1.extend_from_slice(o);
+                d1.advance(m);
+            }
+            assert!(got1 == s1, "{name}: strip history content");
+        }
+        _ => unreachable!(),
     }
 }

@@ -679,8 +679,154 @@ fn check_recovery(filter: impl Fn(Family) -> bool) {
             }
             if incremental_supported(family) {
                 check_fork(&name, level, &data);
+                check_incremental_recovery(&name, level, &data);
             }
         }
+    }
+}
+
+/// Incremental short-buffer (`InsufficientSpace`) and `Stopped` recovery:
+/// a failed call mid-stream must leave matchfinder and cursor rolled back so
+/// retrying reproduces the uninterrupted incremental stream byte-for-byte.
+fn check_incremental_recovery(name: &str, level: CompressionLevel, data: &[u8]) {
+    let half = data.len() / 2;
+    let mut ref_c = Compressor::new(level);
+    let mut out = vec![0u8; Compressor::deflate_compress_bound(data.len()) + 64];
+    let n1 = ref_c
+        .deflate_compress_incremental(&data[..half], &mut out, false, Unstoppable)
+        .unwrap();
+    let head = out[..n1].to_vec();
+    let n2 = ref_c
+        .deflate_compress_incremental(data, &mut out, true, Unstoppable)
+        .unwrap();
+    let ref_tail = out[..n2].to_vec();
+
+    // Short buffer retry.
+    let mut c = Compressor::new(level);
+    let m1 = c
+        .deflate_compress_incremental(&data[..half], &mut out, false, Unstoppable)
+        .unwrap();
+    assert_eq!(&out[..m1], &head[..]);
+    for cap in [0usize, 1, n2 / 2, n2.saturating_sub(1)] {
+        let mut small = vec![0u8; cap];
+        let err = c
+            .deflate_compress_incremental(data, &mut small, true, Unstoppable)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            zenflate::CompressionError::InsufficientSpace,
+            "{name}: incremental cap {cap}"
+        );
+    }
+    let m2 = c
+        .deflate_compress_incremental(data, &mut out, true, Unstoppable)
+        .unwrap();
+    assert!(
+        out[..m2] == ref_tail[..],
+        "{name}: incremental retry after short buffer diverged"
+    );
+
+    // Cancel retry (after=0 cancels before any matching; after=1..=2 cancel mid-call on >=16 KiB tails).
+    for after in [0usize, 1, 2] {
+        let mut c = Compressor::new(level);
+        let _ = c
+            .deflate_compress_incremental(&data[..half], &mut out, false, Unstoppable)
+            .unwrap();
+        let stop = StopAfter::new(after, Cancelled);
+        match c.deflate_compress_incremental(data, &mut out, true, &stop) {
+            Ok(m) => {
+                assert!(after > 0, "{name}: after=0 must cancel");
+                assert!(
+                    out[..m] == ref_tail[..],
+                    "{name}: incremental stop({after}) completed differently"
+                );
+            }
+            Err(zenflate::CompressionError::Stopped(Cancelled)) => {
+                assert_eq!(
+                    c.incremental_pos(),
+                    half,
+                    "{name}: incremental pos changed on cancel"
+                );
+                let m2 = c
+                    .deflate_compress_incremental(data, &mut out, true, Unstoppable)
+                    .unwrap();
+                assert!(
+                    out[..m2] == ref_tail[..],
+                    "{name}: incremental retry after cancel({after}) diverged"
+                );
+            }
+            Err(e) => panic!("{name}: incremental cancel({after}): {e:?}"),
+        }
+    }
+}
+
+/// Multi-block incompressible -> compressible -> incompressible -> compressible
+/// transitions (and compressor reuse across them), verified against zenflate,
+/// libdeflate, and miniz_oxide.
+#[test]
+fn conformance_raw_cmp_multiblock_transitions() {
+    let mut r = Rng(0x0bad_5eed_u64);
+    let mut data = Vec::with_capacity(280_000);
+    data.extend_from_slice(&r.bytes(70_000));
+    data.extend_from_slice(&text(70_000, 101));
+    data.extend_from_slice(&r.bytes(70_000));
+    data.extend_from_slice(&png_rows(128, 128, 3, 102));
+
+    let sample_levels = [
+        ("new(0)", CompressionLevel::new(0)),
+        ("new(1)", CompressionLevel::new(1)),
+        ("new(4)", CompressionLevel::new(4)),
+        ("new(5)", CompressionLevel::new(5)),
+        ("new(9)", CompressionLevel::new(9)),
+        ("new(10)", CompressionLevel::new(10)),
+        ("new(15)", CompressionLevel::new(15)),
+        ("new(22)", CompressionLevel::new(22)),
+        ("new(30)", CompressionLevel::new(30)),
+        ("png(1)", CompressionLevel::png(1)),
+        ("png(2)", CompressionLevel::png(2)),
+        ("png(4)", CompressionLevel::png(4)),
+        ("png(9)", CompressionLevel::png(9)),
+        ("png(15)", CompressionLevel::png(15)),
+        ("png(22)", CompressionLevel::png(22)),
+        ("png(30)", CompressionLevel::png(30)),
+        ("libdeflate(0)", CompressionLevel::libdeflate(0)),
+        ("libdeflate(1)", CompressionLevel::libdeflate(1)),
+        ("libdeflate(6)", CompressionLevel::libdeflate(6)),
+        ("libdeflate(12)", CompressionLevel::libdeflate(12)),
+    ];
+
+    for (name, level) in sample_levels {
+        let mut c = Compressor::new(level);
+        let mut out = vec![0u8; Compressor::deflate_compress_bound(data.len())];
+        let n1 = c.deflate_compress(&data, &mut out, Unstoppable).unwrap();
+        decode_all(&format!("{name} raw->cmp pass 1"), &out[..n1], &data);
+        let first = out[..n1].to_vec();
+
+        // Reuse the same compressor on the reversed layout (CMP->RAW->CMP->RAW)
+        // and then again on the original data (must stay byte-identical).
+        let mut rev = data.clone();
+        rev.reverse();
+        let nr = c.deflate_compress(&rev, &mut out, Unstoppable).unwrap();
+        decode_all(&format!("{name} cmp->raw reuse"), &out[..nr], &rev);
+
+        let n2 = c.deflate_compress(&data, &mut out, Unstoppable).unwrap();
+        assert!(
+            out[..n2] == first[..],
+            "{name}: reused compressor diverged after RAW/CMP transitions"
+        );
+    }
+
+    // Exercise FullOptimal peak scoring (> effort 31) on a smaller RAW->CMP->RAW
+    // multi-block sample so it stays fast in debug builds.
+    let mut small = Vec::with_capacity(24_000);
+    small.extend_from_slice(&r.bytes(8_000));
+    small.extend_from_slice(&text(8_000, 103));
+    small.extend_from_slice(&r.bytes(8_000));
+    for effort in [31, 43, 60] {
+        let mut c = Compressor::new(CompressionLevel::new(effort));
+        let mut out = vec![0u8; Compressor::deflate_compress_bound(small.len())];
+        let n = c.deflate_compress(&small, &mut out, Unstoppable).unwrap();
+        decode_all(&format!("new({effort}) raw->cmp->raw"), &out[..n], &small);
     }
 }
 

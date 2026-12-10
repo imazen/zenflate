@@ -1495,6 +1495,8 @@ fn flush_block_inner(
                         bitbuf >>= 8;
                     } else {
                         os.overflow = true;
+                        bitbuf = 0;
+                        bitcount = 0;
                         break;
                     }
                 }

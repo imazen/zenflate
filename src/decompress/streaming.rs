@@ -853,7 +853,7 @@ impl<S: InputSource> StreamDecompressor<S> {
 
             match self.state {
                 StreamState::WrapperHeader => {
-                    self.parse_wrapper_header()?;
+                    self.parse_wrapper_header(stop)?;
                 }
                 StreamState::BlockHeader => {
                     // Only compact/refill when staged input is low (parse_block_header
@@ -963,12 +963,15 @@ impl<S: InputSource> StreamDecompressor<S> {
     // Wrapper header parsing
     // -----------------------------------------------------------------------
 
-    fn parse_wrapper_header(&mut self) -> Result<(), StreamError<S::Error>> {
+    fn parse_wrapper_header(
+        &mut self,
+        stop: Option<&dyn enough::Stop>,
+    ) -> Result<(), StreamError<S::Error>> {
         self.fill_input().map_err(StreamError::Source)?;
-        let input = &self.input_buf[self.input_pos..self.input_len];
 
         match self.wrapper {
             WrapperFormat::Zlib => {
+                let input = &self.input_buf[self.input_pos..self.input_len];
                 if input.len() < 2 {
                     return Err(StreamError::Decompress(DecompressionError::InvalidHeader));
                 }
@@ -984,7 +987,7 @@ impl<S: InputSource> StreamDecompressor<S> {
                 self.state = StreamState::BlockHeader;
             }
             WrapperFormat::Gzip => {
-                self.parse_gzip_header()?;
+                self.parse_gzip_header(stop)?;
             }
             WrapperFormat::Raw => {
                 self.state = StreamState::BlockHeader;
@@ -993,60 +996,109 @@ impl<S: InputSource> StreamDecompressor<S> {
         Ok(())
     }
 
-    fn parse_gzip_header(&mut self) -> Result<(), StreamError<S::Error>> {
-        let bad = StreamError::Decompress(DecompressionError::InvalidHeader);
-        let input = &self.input_buf[self.input_pos..self.input_len];
-
-        if input.len() < 10 {
-            return Err(bad);
+    fn ensure_header_bytes(
+        &mut self,
+        need: usize,
+        stop: Option<&dyn enough::Stop>,
+    ) -> Result<(), StreamError<S::Error>> {
+        while self.input_len - self.input_pos < need {
+            if let Some(s) = stop {
+                s.check()
+                    .map_err(|reason| StreamError::Decompress(DecompressionError::from(reason)))?;
+            }
+            let prev = self.input_len - self.input_pos;
+            self.fill_input().map_err(StreamError::Source)?;
+            if self.input_len - self.input_pos == prev {
+                return Err(StreamError::Decompress(DecompressionError::InvalidHeader));
+            }
         }
-        if input[0] != GZIP_ID1
-            || input[1] != GZIP_ID2
-            || input[2] != GZIP_CM_DEFLATE
-            || input[3] & GZIP_FRESERVED != 0
+        Ok(())
+    }
+
+    fn skip_header_bytes(
+        &mut self,
+        mut count: usize,
+        stop: Option<&dyn enough::Stop>,
+    ) -> Result<(), StreamError<S::Error>> {
+        while count > 0 {
+            let avail = self.input_len - self.input_pos;
+            if avail == 0 {
+                if let Some(s) = stop {
+                    s.check().map_err(|reason| {
+                        StreamError::Decompress(DecompressionError::from(reason))
+                    })?;
+                }
+                self.fill_input().map_err(StreamError::Source)?;
+                if self.input_len - self.input_pos == 0 {
+                    return Err(StreamError::Decompress(DecompressionError::InvalidHeader));
+                }
+                continue;
+            }
+            let step = avail.min(count);
+            self.input_pos += step;
+            count -= step;
+        }
+        Ok(())
+    }
+
+    fn skip_header_cstr(
+        &mut self,
+        stop: Option<&dyn enough::Stop>,
+    ) -> Result<(), StreamError<S::Error>> {
+        loop {
+            let slice = &self.input_buf[self.input_pos..self.input_len];
+            if let Some(nul) = slice.iter().position(|&b| b == 0) {
+                self.input_pos += nul + 1;
+                return Ok(());
+            }
+            self.input_pos = self.input_len;
+            if let Some(s) = stop {
+                s.check()
+                    .map_err(|reason| StreamError::Decompress(DecompressionError::from(reason)))?;
+            }
+            self.fill_input().map_err(StreamError::Source)?;
+            if self.input_pos >= self.input_len {
+                return Err(StreamError::Decompress(DecompressionError::InvalidHeader));
+            }
+        }
+    }
+
+    fn parse_gzip_header(
+        &mut self,
+        stop: Option<&dyn enough::Stop>,
+    ) -> Result<(), StreamError<S::Error>> {
+        let bad = StreamError::Decompress(DecompressionError::InvalidHeader);
+        self.ensure_header_bytes(10, stop)?;
+        let hdr = &self.input_buf[self.input_pos..self.input_pos + 10];
+        if hdr[0] != GZIP_ID1
+            || hdr[1] != GZIP_ID2
+            || hdr[2] != GZIP_CM_DEFLATE
+            || hdr[3] & GZIP_FRESERVED != 0
         {
             return Err(bad);
         }
-        let flg = input[3];
-        let mut pos = 10;
+        let flg = hdr[3];
+        self.input_pos += 10;
 
         if flg & GZIP_FEXTRA != 0 {
-            if pos + 2 > input.len() {
-                return Err(bad);
-            }
-            let xlen = u16::from_le_bytes([input[pos], input[pos + 1]]) as usize;
-            pos += 2;
-            if pos + xlen > input.len() {
-                return Err(bad);
-            }
-            pos += xlen;
+            self.ensure_header_bytes(2, stop)?;
+            let xlen = u16::from_le_bytes([
+                self.input_buf[self.input_pos],
+                self.input_buf[self.input_pos + 1],
+            ]) as usize;
+            self.input_pos += 2;
+            self.skip_header_bytes(xlen, stop)?;
         }
         if flg & GZIP_FNAME != 0 {
-            while pos < input.len() && input[pos] != 0 {
-                pos += 1;
-            }
-            if pos >= input.len() {
-                return Err(bad);
-            }
-            pos += 1;
+            self.skip_header_cstr(stop)?;
         }
         if flg & GZIP_FCOMMENT != 0 {
-            while pos < input.len() && input[pos] != 0 {
-                pos += 1;
-            }
-            if pos >= input.len() {
-                return Err(bad);
-            }
-            pos += 1;
+            self.skip_header_cstr(stop)?;
         }
         if flg & GZIP_FHCRC != 0 {
-            if pos + 2 > input.len() {
-                return Err(bad);
-            }
-            pos += 2;
+            self.skip_header_bytes(2, stop)?;
         }
 
-        self.input_pos += pos;
         self.state = StreamState::BlockHeader;
         Ok(())
     }
@@ -1611,7 +1663,11 @@ impl<S: InputSource> StreamDecompressor<S> {
                     // If new data was loaded and we had overread zeros in bitbuf
                     // from the previous staging buffer, purge them.
                     if self.overread_count > 0 && new_avail > old_avail {
-                        let real_bits = self.bitsleft - (self.overread_count as u32 * 8);
+                        let Some(real_bits) =
+                            self.bitsleft.checked_sub(self.overread_count as u32 * 8)
+                        else {
+                            return Err(bad.into());
+                        };
                         self.bitsleft = real_bits;
                         self.bitbuf &= bitmask(real_bits);
                         self.overread_count = 0;
@@ -2926,6 +2982,116 @@ mod tests {
                 other => panic!("capacity {capacity}: expected BadData after reset, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn test_stream_gzip_header_over_32k() {
+        let payload = b"hello after a >32 KiB RFC 1952 gzip header!";
+        let mut c = libdeflater::Compressor::new(libdeflater::CompressionLvl::new(6).unwrap());
+        let mut raw_gz = vec![0u8; c.gzip_compress_bound(payload.len())];
+        let gz_len = c.gzip_compress(payload, &mut raw_gz).unwrap();
+        raw_gz.truncate(gz_len);
+
+        // Build a valid gzip stream with >32 KiB FEXTRA + >32 KiB FNAME + >32 KiB FCOMMENT + FHCRC.
+        let mut gz = Vec::new();
+        gz.extend_from_slice(&[
+            GZIP_ID1,
+            GZIP_ID2,
+            GZIP_CM_DEFLATE,
+            GZIP_FEXTRA | GZIP_FNAME | GZIP_FCOMMENT | GZIP_FHCRC,
+            0,
+            0,
+            0,
+            0, // MTIME
+            0, // XFL
+            3, // OS
+        ]);
+        let xlen: u16 = 45_000;
+        gz.extend_from_slice(&xlen.to_le_bytes());
+        gz.extend(core::iter::repeat_n(0x42u8, xlen as usize));
+        gz.extend(core::iter::repeat_n(b'f', 40_000));
+        gz.push(0); // FNAME NUL
+        gz.extend(core::iter::repeat_n(b'c', 40_000));
+        gz.push(0); // FCOMMENT NUL
+        gz.extend_from_slice(&[0x12, 0x34]); // FHCRC
+        gz.extend_from_slice(&raw_gz[10..]);
+
+        // One-shot baseline succeeds.
+        let mut one_shot = vec![0u8; payload.len()];
+        let outcome = Decompressor::new()
+            .gzip_decompress(&gz, &mut one_shot, enough::Unstoppable)
+            .unwrap();
+        assert_eq!(outcome.output_written, payload.len());
+        assert_eq!(&one_shot, payload);
+
+        // Streaming succeeds both from a whole slice and from 1-byte chunks.
+        let mut dec = StreamDecompressor::gzip(gz.as_slice(), 1024);
+        assert_eq!(stream_decompress_all(&mut dec).unwrap(), payload);
+        assert_eq!(dec.input_consumed(), gz.len() as u64);
+
+        let src = ChunkedSource {
+            data: &gz,
+            chunk_size: 137,
+        };
+        let mut dec = StreamDecompressor::gzip(src, 1024);
+        assert_eq!(stream_decompress_all(&mut dec).unwrap(), payload);
+        assert_eq!(dec.input_consumed(), gz.len() as u64);
+
+        // Truncated inside >32 KiB FEXTRA or FNAME must still return InvalidHeader.
+        let trunc_extra = &gz[..10 + 2 + 40_000];
+        let mut dec = StreamDecompressor::gzip(trunc_extra, 1024);
+        assert!(matches!(
+            stream_decompress_all(&mut dec),
+            Err(StreamError::Decompress(DecompressionError::InvalidHeader))
+        ));
+
+        let trunc_fname = &gz[..10 + 2 + xlen as usize + 35_000];
+        let mut dec = StreamDecompressor::gzip(trunc_fname, 1024);
+        assert!(matches!(
+            stream_decompress_all(&mut dec),
+            Err(StreamError::Decompress(DecompressionError::InvalidHeader))
+        ));
+    }
+
+    #[test]
+    fn test_stream_gzip_large_header_respects_stop() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CancelAfter(AtomicUsize);
+        impl enough::Stop for CancelAfter {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                match self.0.load(Ordering::Relaxed) {
+                    0 => Err(enough::StopReason::Cancelled),
+                    n => {
+                        self.0.store(n - 1, Ordering::Relaxed);
+                        Ok(())
+                    }
+                }
+            }
+        }
+
+        // 128 KiB FNAME without NUL: must cancel promptly instead of scanning all.
+        let mut gz = vec![
+            GZIP_ID1,
+            GZIP_ID2,
+            GZIP_CM_DEFLATE,
+            GZIP_FNAME,
+            0,
+            0,
+            0,
+            0,
+            0,
+            3,
+        ];
+        gz.extend(core::iter::repeat_n(b'a', 128 * 1024));
+        let mut dec = StreamDecompressor::gzip(gz.as_slice(), 1024);
+        let stop = CancelAfter(AtomicUsize::new(3));
+        let pulse = how_far::StopOnly::new(stop);
+        let err = dec.fill_with_pulse(&pulse).unwrap_err();
+        assert!(matches!(
+            err,
+            StreamError::Decompress(DecompressionError::Stopped(enough::StopReason::Cancelled))
+        ));
     }
 }
 
